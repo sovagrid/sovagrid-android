@@ -494,7 +494,7 @@ class HubActivity : Activity() {
 
     private fun renderFilesystemAlerts(root: LinearLayout, latest: HubSnapshot) {
         root.addView(label("Тревоги по дискам и inode", 20f))
-        root.addView(label("Правила работают на выбранном Ubuntu-сервере. Неполный или устаревший снимок не закрывает тревогу.", 13f))
+        root.addView(label("Правила работают на выбранном Linux-сервере. Неполный или устаревший снимок не закрывает тревогу.", 13f))
         if (latest.servers.isEmpty()) {
             root.addView(label("На Hub пока нет серверов."))
             return

@@ -33,6 +33,8 @@ class ServerBootstrapTest {
 
     @Test fun parserAcceptsOnlyFixedPrivateJobStates() {
         assertEquals(FirstInstallState.NONE, parse("SG_INSTALL_JOB_V1:none\n").state)
+        assertEquals(FirstInstallJob(FirstInstallState.FAILED, "START", "UBUNTU"),
+            parse("SG_INSTALL_JOB_V1:failed:START:UBUNTU\n"))
         assertEquals(FirstInstallJob(FirstInstallState.RUNNING, "RUN"),
             parse("SG_INSTALL_JOB_V1:running:RUN:NONE\n"))
         assertEquals(FirstInstallJob(FirstInstallState.DONE, "DONE"),

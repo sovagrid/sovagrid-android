@@ -49,10 +49,17 @@ object ServerBootstrap {
         "}",
         "check_empty() {",
         "  [[ \$(/usr/bin/id -u) == 0 ]] || refuse ROOT",
-        "  [[ -r /etc/os-release ]] || refuse UBUNTU",
-        "  . /etc/os-release",
-        "  [[ \${ID:-} == ubuntu ]] || refuse UBUNTU",
-        "  [[ \${VERSION_ID:-} == 22.04 || \${VERSION_ID:-} == 24.04 || \${VERSION_ID:-} == 26.04 ]] || refuse UBUNTU",
+        "  SOVAGRID_MIN_PYTHON='3.10'",
+        "  SOVAGRID_MIN_SYSTEMD='247'",
+        "  [ \"\$(uname -s 2>/dev/null)\" = Linux ] || { refuse UBUNTU; }",
+        "  [ -x /usr/bin/python3 ] && /usr/bin/python3 -B -I -c 'import sys; raise SystemExit(sys.version_info[:2] < tuple(map(int, sys.argv[1].split(\".\"))))' \"\$SOVAGRID_MIN_PYTHON\" >/dev/null 2>&1 || { refuse UBUNTU; }",
+        "  [ -d /run/systemd/system ] || { refuse UBUNTU; }",
+        "  systemd_details=\$(systemctl show --property=Version --value 2>/dev/null) || { refuse UBUNTU; }",
+        "  systemd_version=\${systemd_details%%[!0-9]*}",
+        "  case \"\$systemd_version\" in ''|*[!0-9]*) refuse UBUNTU ;; esac",
+        "  [ \${#systemd_version} -le 4 ] && [ \"\$systemd_version\" -ge \"\$SOVAGRID_MIN_SYSTEMD\" ] || { refuse UBUNTU; }",
+        "  systemd_state=\$(systemctl is-system-running 2>/dev/null || true)",
+        "  case \"\$systemd_state\" in running|degraded) ;; *) refuse UBUNTU ;; esac",
         "  for path in /opt/sovagrid-src /opt/sovagrid-agent /opt/sovagrid-vpn /opt/sovagrid-agent-installer /etc/sovagrid /etc/sovagrid-hub /etc/sovagrid-agent-tunnel /etc/sovagrid-agent-tunnel-public /var/lib/sovagrid /var/lib/sovagrid-agent /var/lib/sovagrid-agent-enrollment /var/lib/sovagrid-hub-tunnels; do",
         "    [[ ! -e \$path && ! -L \$path ]] || refuse EXISTING",
         "  done",
@@ -242,7 +249,7 @@ object ServerBootstrap {
 
     fun failureText(reason: String): String = when (reason) {
         "ROOT" -> "Для первой установки нужны root или права sudo без запроса пароля. Пароль SSH не заменяет разрешение sudo."
-        "UBUNTU" -> "Для первой установки нужна Ubuntu 22.04, 24.04 или 26.04 с systemd."
+        "UBUNTU" -> "Нужны Linux, Python 3.10+ и работающий systemd 247+."
         "EXISTING" -> "На сервере уже есть SovaGrid или заняты его служебные пути."
         "DOWNLOAD", "DOWNLOAD_TOOL" -> "Сервер не смог загрузить пакет. Проверьте доступ к GitHub."
         "HASH" -> "Пакет или манифест не совпали с проверенным SHA-256."

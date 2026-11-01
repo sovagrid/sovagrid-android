@@ -657,7 +657,7 @@ class PanelActivity : Activity() {
             ServerDeployment.CONFLICT -> "Найдена неполная установка" to
                 "На сервере заняты файлы или службы SovaGrid, но управляемый Hub не подтверждён. Автоматическая установка не запускается; проверьте состояние сервера в SovaGrid Connect."
             ServerDeployment.UNSUPPORTED -> "ОС пока не поддерживается" to
-                "Установка серверной части сейчас поддерживается на Ubuntu. SSH-терминал и файлы можно использовать независимо от Hub."
+                "Серверной части нужны Linux, Python 3.10+ и работающий systemd 247+. SSH-терминал и файлы можно использовать независимо от Hub."
             else -> return
         }
         status.text = title
