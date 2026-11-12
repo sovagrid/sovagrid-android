@@ -1,6 +1,6 @@
-/* SPDX-License-Identifier: AGPL-3.0-only
+/* SPDX-License-Identifier: MIT
  * Copyright (C) 2026 Jigokuraku01
- * Additional author attribution terms: see ATTRIBUTION.md. */
+ */
 package org.sovagrid.android
 
 /** Fixed Docker actions; neither the UI nor the API accepts a shell command here. */

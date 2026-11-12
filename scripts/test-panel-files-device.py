@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jigokuraku01
-# Additional author attribution terms: see ATTRIBUTION.md.
 """Actual panel HTTP/Blob download + system picker upload on a disposable AVD.
 
 Requires an already booted AVD whose name begins SovaGridPanelFiles, debug and

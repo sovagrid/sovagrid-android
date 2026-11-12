@@ -1,6 +1,6 @@
-/* SPDX-License-Identifier: AGPL-3.0-only
+/* SPDX-License-Identifier: MIT
  * Copyright (C) 2026 Jigokuraku01
- * Additional author attribution terms: see ATTRIBUTION.md. */
+ */
 package org.sovagrid.android
 
 import android.app.Activity
@@ -36,9 +36,9 @@ class AboutActivity : Activity() {
             isAllCaps = false
             setOnClickListener { openSource() }
         })
-        root.addView(text("SovaGrid распространяется по AGPL-3.0-only с дополнительным условием сохранения авторства в ATTRIBUTION.md. Программа предоставляется «как есть», без каких-либо гарантий.", 15f))
+        root.addView(text("SovaGrid распространяется по MIT с сохранением copyright и текста лицензии в копиях программы. Программа предоставляется «как есть», без каких-либо гарантий.", 15f))
         listOf(
-            "Лицензия AGPLv3" to "LICENSE",
+            "Лицензия MIT" to "LICENSE",
             "Авторство и дополнительное условие" to "ATTRIBUTION.md",
             "Уведомление" to "NOTICE",
             "Лицензии сторонних библиотек" to "THIRD_PARTY_NOTICES.txt"

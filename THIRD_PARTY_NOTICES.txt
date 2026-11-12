@@ -1,7 +1,6 @@
 SovaGrid Android — third-party notices
 
-SovaGrid's own AGPL-3.0-only license and additional author attribution are in
-LICENSE and ATTRIBUTION.md. The following independent components retain their
+SovaGrid's own MIT license is in LICENSE; ATTRIBUTION.md records authorship. The following independent components retain their
 own licenses. This document includes the complete upstream license and NOTICE
 texts identified for the Android runtime dependencies in version 0.3.1.
 

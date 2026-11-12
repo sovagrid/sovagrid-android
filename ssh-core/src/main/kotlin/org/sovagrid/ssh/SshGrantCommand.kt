@@ -1,6 +1,6 @@
-/* SPDX-License-Identifier: AGPL-3.0-only
+/* SPDX-License-Identifier: MIT
  * Copyright (C) 2026 Jigokuraku01
- * Additional author attribution terms: see ATTRIBUTION.md. */
+ */
 package org.sovagrid.ssh
 
 /** A one-shot local Hub container issues the grant; arbitrary HTTP clients cannot mint one. */
