@@ -6,12 +6,11 @@ package org.sovagrid.ssh
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.common.SecurityUtils
 import net.schmizz.sshj.connection.channel.direct.Session
-import net.schmizz.sshj.connection.channel.direct.DirectConnection
 import net.schmizz.sshj.connection.channel.direct.LocalPortForwarder
 import net.schmizz.sshj.connection.channel.direct.Parameters
+import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.password.PasswordUtils
-import net.schmizz.sshj.sftp.SFTPClient
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.io.IOException
 import java.io.InputStream
@@ -47,6 +46,8 @@ class ServerBootstrapException(message: String) : IOException(message)
 /** The gateway key is pinned independently from the destination key. Credentials are never stored. */
 class JumpHost(val endpoint: Endpoint, val pinnedWireBase64: String, val authentication: Authentication)
 
+private const val MAX_SSH_HOPS = 16
+
 class SshClientCore {
     init {
         // Android ships a limited provider named BC. SSHJ sees that name and skips
@@ -67,48 +68,42 @@ class SshClientCore {
         timeout = 20_000
     }
 
-    /** Connects with a verifier that always rejects. No username, password or key is sent. */
-    fun probe(endpoint: Endpoint, jump: JumpHost? = null): HostKeySnapshot {
+    /** Connects with a verifier that always rejects. No credentials go to the unverified endpoint. */
+    fun probe(endpoint: Endpoint, jump: JumpHost? = null): HostKeySnapshot =
+        probe(endpoint, listOfNotNull(jump))
+
+    internal fun probe(endpoint: Endpoint, hops: List<JumpHost>): HostKeySnapshot {
         val verifier = ProbeVerifier()
-        val client = newClient()
-        client.addHostKeyVerifier(verifier)
-        var gateway: SSHClient? = null
-        var channel: DirectConnection? = null
         try {
-            if (jump == null) {
-                client.connect(endpoint.host, endpoint.port)
-            } else {
-                val tunnel = connectGateway(jump, endpoint)
-                gateway = tunnel.first
-                channel = tunnel.second
-                client.connectVia(channel)
+            connectRoute(endpoint, verifier, hops).use {
+                throw IOException("Server did not present a host key")
             }
-            throw IOException("Server did not present a host key")
         } catch (error: IOException) {
             return verifier.observed ?: throw error
-        } finally {
-            runCatching { client.disconnect() }
-            runCatching { channel?.close() }
-            runCatching { gateway?.disconnect() }
-            jump?.authentication?.clear()
         }
     }
 
-    private fun connectGateway(jump: JumpHost, destination: Endpoint): Pair<SSHClient, DirectConnection> {
-        val gateway = newClient()
-        val verifier = PinnedVerifier(jump.endpoint, jump.pinnedWireBase64)
-        gateway.addHostKeyVerifier(verifier)
+    private fun connectRoute(endpoint: Endpoint, verifier: HostKeyVerifier, hops: List<JumpHost>): OwnedSshRoute {
+        val route = OwnedSshRoute()
         try {
-            gateway.connect(jump.endpoint.host, jump.endpoint.port)
-            authenticate(gateway, jump.endpoint, jump.authentication)
-            // SSHJ sends destination.host to the gateway, so 127.0.0.1 means the gateway loopback.
-            val channel = gateway.newDirectConnection(destination.host, destination.port)
-            return gateway to channel
+            require(hops.size <= MAX_SSH_HOPS) { "Too many SSH hops" }
+            for (hop in hops) {
+                val pinned = PinnedVerifier(hop.endpoint, hop.pinnedWireBase64)
+                val client = newClient().apply { addHostKeyVerifier(pinned) }
+                try {
+                    route.connect(client, hop.endpoint)
+                    authenticate(client, hop.endpoint, hop.authentication)
+                } catch (error: Exception) {
+                    throw keyError(hop.endpoint, hop.pinnedWireBase64, pinned) ?: error
+                }
+            }
+            route.connect(newClient().apply { addHostKeyVerifier(verifier) }, endpoint)
+            return route
         } catch (error: Exception) {
-            runCatching { gateway.disconnect() }
-            throw keyError(jump.endpoint, jump.pinnedWireBase64, verifier) ?: error
+            route.close()
+            throw error
         } finally {
-            jump.authentication.clear()
+            hops.forEach { it.authentication.clear() }
         }
     }
 
@@ -136,72 +131,50 @@ class SshClientCore {
         return HostKeyChangedException(expected, presented.fingerprintSha256, endpoint)
     }
 
-    /** Opens Hub on the verified destination SSH host's loopback, optionally through a verified gateway. */
-    fun openHubPanel(endpoint: Endpoint, pinnedWireBase64: String, authentication: Authentication,
-                     jump: JumpHost? = null): LocalForwardConnection {
-        val verifier = PinnedVerifier(endpoint, pinnedWireBase64)
-        val client = newClient()
-        client.addHostKeyVerifier(verifier)
-        var socket: ServerSocket? = null
-        var gateway: SSHClient? = null
-        var channel: DirectConnection? = null
+    private fun <T> openPinnedRoute(endpoint: Endpoint, pin: String, authentication: Authentication,
+                                    hops: List<JumpHost>, open: (OwnedSshRoute) -> T): T {
+        val verifier = PinnedVerifier(endpoint, pin)
+        var route: OwnedSshRoute? = null
         try {
-            if (jump == null) {
-                client.connect(endpoint.host, endpoint.port)
-            } else {
-                val route = connectGateway(jump, endpoint)
-                gateway = route.first
-                channel = route.second
-                client.connectVia(channel)
-            }
-            authenticate(client, endpoint, authentication)
-            socket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-            val parameters = Parameters("127.0.0.1", socket.localPort, "127.0.0.1", 8766)
-            val forwarder = client.newLocalPortForwarder(parameters, socket)
-            return LocalForwardConnection(client, socket, forwarder, gateway, channel)
+            route = connectRoute(endpoint, verifier, hops)
+            authenticate(route.client, endpoint, authentication)
+            return open(route)
         } catch (error: Exception) {
-            runCatching { socket?.close() }
-            runCatching { client.disconnect() }
-            runCatching { channel?.close() }
-            runCatching { gateway?.disconnect() }
-            throw keyError(endpoint, pinnedWireBase64, verifier) ?: error
+            route?.close()
+            throw keyError(endpoint, pin, verifier) ?: error
         } finally {
             authentication.clear()
-            jump?.authentication?.clear()
         }
     }
 
-    /** Uses the same pinned destination and optional pinned gateway as the terminal. */
-    fun openFiles(endpoint: Endpoint, pinnedWireBase64: String, authentication: Authentication,
-                  jump: JumpHost? = null): SftpConnection {
-        val verifier = PinnedVerifier(endpoint, pinnedWireBase64)
-        val client = newClient()
-        client.addHostKeyVerifier(verifier)
-        var gateway: SSHClient? = null
-        var channel: DirectConnection? = null
-        var sftp: SFTPClient? = null
-        try {
-            if (jump == null) client.connect(endpoint.host, endpoint.port)
-            else {
-                val route = connectGateway(jump, endpoint)
-                gateway = route.first
-                channel = route.second
-                client.connectVia(channel)
+    /** Opens Hub on the verified destination's loopback. */
+    fun openHubPanel(endpoint: Endpoint, pinnedWireBase64: String, authentication: Authentication,
+                     jump: JumpHost? = null): LocalForwardConnection =
+        openHubPanel(endpoint, pinnedWireBase64, authentication, listOfNotNull(jump))
+
+    internal fun openHubPanel(endpoint: Endpoint, pinnedWireBase64: String, authentication: Authentication,
+                              hops: List<JumpHost>): LocalForwardConnection =
+        openPinnedRoute(endpoint, pinnedWireBase64, authentication, hops) { route ->
+            val socket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+            try {
+                val parameters = Parameters("127.0.0.1", socket.localPort, "127.0.0.1", 8766)
+                LocalForwardConnection(route, socket, route.client.newLocalPortForwarder(parameters, socket))
+            } catch (error: Exception) {
+                runCatching { socket.close() }
+                throw error
             }
-            authenticate(client, endpoint, authentication)
-            sftp = client.newSFTPClient()
-            return SftpConnection(client, sftp, gateway, channel)
-        } catch (error: Exception) {
-            runCatching { sftp?.close() }
-            runCatching { client.disconnect() }
-            runCatching { channel?.close() }
-            runCatching { gateway?.disconnect() }
-            throw keyError(endpoint, pinnedWireBase64, verifier) ?: error
-        } finally {
-            authentication.clear()
-            jump?.authentication?.clear()
         }
-    }
+
+    /** Uses the same verified route as the terminal. */
+    fun openFiles(endpoint: Endpoint, pinnedWireBase64: String, authentication: Authentication,
+                  jump: JumpHost? = null): SftpConnection =
+        openFiles(endpoint, pinnedWireBase64, authentication, listOfNotNull(jump))
+
+    internal fun openFiles(endpoint: Endpoint, pinnedWireBase64: String, authentication: Authentication,
+                           hops: List<JumpHost>): SftpConnection =
+        openPinnedRoute(endpoint, pinnedWireBase64, authentication, hops) { route ->
+            SftpConnection(route, route.client.newSFTPClient())
+        }
 
     /** Opens a live shell only after the pinned key has passed verification. */
     fun openShell(
@@ -213,54 +186,50 @@ class SshClientCore {
         jump: JumpHost? = null,
         columns: Int = 80,
         rows: Int = 24
+    ): ShellConnection = openShell(endpoint, pinnedWireBase64, authentication, onOutput, onClosed,
+        listOfNotNull(jump), columns, rows)
+
+    internal fun openShell(
+        endpoint: Endpoint,
+        pinnedWireBase64: String,
+        authentication: Authentication,
+        onOutput: (String) -> Unit,
+        onClosed: () -> Unit,
+        hops: List<JumpHost>,
+        columns: Int = 80,
+        rows: Int = 24
     ): ShellConnection {
-        require(columns in 2..500 && rows in 2..300) { "Invalid PTY dimensions" }
-        val verifier = PinnedVerifier(endpoint, pinnedWireBase64)
-        val client = newClient()
-        client.addHostKeyVerifier(verifier)
-        var session: Session? = null
-        var shell: Session.Shell? = null
-        var gateway: SSHClient? = null
-        var channel: DirectConnection? = null
-        try {
-            if (jump == null) {
-                client.connect(endpoint.host, endpoint.port)
-            } else {
-                val tunnel = connectGateway(jump, endpoint)
-                gateway = tunnel.first
-                channel = tunnel.second
-                client.connectVia(channel)
-            }
-            authenticate(client, endpoint, authentication)
-            session = client.startSession()
-            session.allocatePTY("xterm-256color", columns, rows, 0, 0, emptyMap())
-            shell = session.startShell()
-            return ShellConnection(client, session, shell, gateway, channel, onOutput, onClosed)
-        } catch (error: Exception) {
-            runCatching { shell?.close() }
-            runCatching { session?.close() }
-            runCatching { client.disconnect() }
-            runCatching { channel?.close() }
-            runCatching { gateway?.disconnect() }
-            keyError(endpoint, pinnedWireBase64, verifier)?.let { throw it }
-            throw error
-        } finally {
+        if (columns !in 2..500 || rows !in 2..300) {
             authentication.clear()
-            jump?.authentication?.clear()
+            hops.forEach { it.authentication.clear() }
+            throw IllegalArgumentException("Invalid PTY dimensions")
+        }
+        return openPinnedRoute(endpoint, pinnedWireBase64, authentication, hops) { route ->
+            val session = route.client.startSession()
+            var shell: Session.Shell? = null
+            try {
+                session.allocatePTY("xterm-256color", columns, rows, 0, 0, emptyMap())
+                shell = session.startShell()
+                ShellConnection(route, session, shell, onOutput, onClosed)
+            } catch (error: Exception) {
+                runCatching { shell?.close() }
+                runCatching { session.close() }
+                throw error
+            }
         }
     }
+
 }
 
 class LocalForwardConnection internal constructor(
-    private val client: SSHClient,
+    private val route: OwnedSshRoute,
     private val socket: ServerSocket,
-    private val forwarder: LocalPortForwarder,
-    private val gateway: SSHClient?,
-    private val channel: DirectConnection?
+    private val forwarder: LocalPortForwarder
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
+    private val client get() = route.client
     val localPort: Int = socket.localPort
-    val isOpen: Boolean get() = !closed.get() && client.isConnected && gateway?.isConnected != false
+    val isOpen: Boolean get() = !closed.get() && route.isConnected
 
     /** A bounded check through this connection's loopback forward before showing an unverified panel. */
     fun probeHubHealth(): Boolean {
@@ -457,18 +426,14 @@ class LocalForwardConnection internal constructor(
         if (!closed.compareAndSet(false, true)) return
         runCatching { socket.close() }
         listener.interrupt()
-        runCatching { client.disconnect() }
-        runCatching { channel?.close() }
-        runCatching { gateway?.disconnect() }
+        route.close()
     }
 }
 
 class ShellConnection internal constructor(
-    private val client: SSHClient,
+    private val route: OwnedSshRoute,
     private val session: Session,
     private val shell: Session.Shell,
-    private val gateway: SSHClient?,
-    private val channel: DirectConnection?,
     private val onOutput: (String) -> Unit,
     private val onClosed: () -> Unit
 ) : AutoCloseable {
@@ -528,9 +493,7 @@ class ShellConnection internal constructor(
         if (!closed.compareAndSet(false, true)) return
         runCatching { shell.close() }
         runCatching { session.close() }
-        runCatching { client.disconnect() }
-        runCatching { channel?.close() }
-        runCatching { gateway?.disconnect() }
+        route.close()
         readers.shutdownNow()
     }
 }

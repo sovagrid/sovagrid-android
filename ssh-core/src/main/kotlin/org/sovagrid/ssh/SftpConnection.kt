@@ -3,8 +3,6 @@
  */
 package org.sovagrid.ssh
 
-import net.schmizz.sshj.SSHClient
-import net.schmizz.sshj.connection.channel.direct.DirectConnection
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.OpenMode
@@ -49,13 +47,11 @@ data class RemoteEntry(val name: String, val isDirectory: Boolean, val isFile: B
 
 /** A single authenticated SFTP connection. Caller serializes operations and may close concurrently to cancel I/O. */
 class SftpConnection internal constructor(
-    private val client: SSHClient,
-    private val sftp: SFTPClient,
-    private val gateway: SSHClient?,
-    private val channel: DirectConnection?
+    private val route: OwnedSshRoute,
+    private val sftp: SFTPClient
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
-    val isOpen: Boolean get() = !closed.get() && client.isConnected && gateway?.isConnected != false
+    val isOpen: Boolean get() = !closed.get() && route.isConnected
 
     fun home(): String = checked { RemotePath.normalize(sftp.canonicalize(".")) }
 
@@ -141,9 +137,7 @@ class SftpConnection internal constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        runCatching { client.disconnect() }
+        route.close()
         runCatching { sftp.close() }
-        runCatching { channel?.close() }
-        runCatching { gateway?.disconnect() }
     }
 }

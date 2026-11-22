@@ -17,7 +17,6 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
-import net.schmizz.sshj.SSHClient
 
 /** Optional fixture with two independent SSH listeners, keys and credentials. */
 class PanelJumpIntegrationTest {
@@ -83,13 +82,10 @@ class PanelJumpIntegrationTest {
         val panel = core.openHubPanel(f.home, homePin, f.homeAuth(),
             JumpHost(f.gateway, gatewayPin, f.gatewayAuth()))
         val localPort = panel.localPort
-        fun sshConnection(name: String): SSHClient {
-            val field = LocalForwardConnection::class.java.getDeclaredField(name)
-            field.isAccessible = true
-            return field.get(panel) as SSHClient
-        }
-        val homeConnection = sshConnection("client")
-        val gatewayConnection = sshConnection("gateway")
+        val routeField = LocalForwardConnection::class.java.getDeclaredField("route")
+        routeField.isAccessible = true
+        val route = routeField.get(panel) as OwnedSshRoute
+        assertTrue(route.isConnected)
         panel.use {
             assertFixturePanel(panel)
             val password = panel.readBootstrapPassword()
@@ -100,11 +96,46 @@ class PanelJumpIntegrationTest {
             }
         }
         assertFalse(panel.isOpen)
-        assertFalse(homeConnection.isConnected)
-        assertFalse(gatewayConnection.isConnected)
+        assertFalse(route.client.isConnected)
+        assertFalse(route.isConnected)
         assertThrows(IOException::class.java) {
             Socket("127.0.0.1", localPort).use { }
         }
+    }
+
+    @Test fun orderedRouteUsesBothPinnedHops() {
+        val f = fixture()
+        val relayPort = System.getenv("SOVAGRID_TEST_PANEL_RELAY_PORT")
+        val relayKeyPath = System.getenv("SOVAGRID_TEST_PANEL_RELAY_KEY_PATH")
+        assumeTrue(!relayPort.isNullOrBlank() && !relayKeyPath.isNullOrBlank(), "Second SSH hop unavailable")
+        val relay = Endpoint("127.0.0.1", requireNotNull(relayPort).toInt(), f.gateway.username)
+        val relayPem = Files.readString(Path.of(requireNotNull(relayKeyPath)))
+        val core = SshClientCore()
+        val gatewayPin = core.probe(f.gateway).wireBase64
+        fun gateway() = JumpHost(f.gateway, gatewayPin, f.gatewayAuth())
+        val relayPin = core.probe(relay, gateway()).wireBase64
+        fun secondHop(pin: String) = JumpHost(relay, pin, Authentication.PrivateKey(relayPem, charArrayOf()))
+        val homePin = core.probe(f.home, listOf(gateway(), secondHop(relayPin))).wireBase64
+        assertEquals(3, setOf(gatewayPin, relayPin, homePin).size)
+        core.openHubPanel(f.home, homePin, f.homeAuth(), listOf(gateway(), secondHop(relayPin))).use {
+            assertFixturePanel(it)
+        }
+        val relayError = assertThrows(HostKeyChangedException::class.java) {
+            core.openHubPanel(f.home, homePin, f.homeAuth(), listOf(gateway(), secondHop(gatewayPin)))
+        }
+        assertEquals(relay, relayError.endpoint)
+    }
+
+    @Test fun routeLimitClearsUnusedCredentialsBeforeConnecting() {
+        val endpoint = Endpoint("127.0.0.1", 1, "fixture")
+        val hops = List(17) { JumpHost(endpoint, "", Authentication.Password(charArrayOf('x'))) }
+        val targetAuth = Authentication.Password(charArrayOf('x'))
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            SshClientCore().openFiles(endpoint, "", targetAuth, hops)
+        }
+        assertEquals("Too many SSH hops", error.message)
+        assertArrayEquals(charArrayOf('\u0000'), targetAuth.secret)
+        for (hop in hops) assertArrayEquals(charArrayOf('\u0000'), (hop.authentication as Authentication.Password).secret)
     }
 
     @Test fun changedKeyAtEitherHopBlocksPanel() {
