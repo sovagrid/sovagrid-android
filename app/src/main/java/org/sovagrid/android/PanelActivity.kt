@@ -127,6 +127,8 @@ class PanelActivity : Activity() {
     private var probing = false
     private var routeGeneration = 0
     private var targetDestination = false
+    private var orderedAccess: SshRouteAccess? = null
+    private var legacyAccess: LinearLayout? = null
 
     private lateinit var server: SavedServer
     private lateinit var endpoint: Endpoint
@@ -173,6 +175,8 @@ class PanelActivity : Activity() {
     }
 
     private fun showLogin() {
+        orderedAccess?.clear()
+        orderedAccess = null
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(20, 20, 20, 20)
@@ -196,11 +200,12 @@ class PanelActivity : Activity() {
             val choices = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
             val onGateway = RadioButton(this).apply {
                 id = View.generateViewId()
-                text = "На промежуточном узле"
+                text = if (server.hasOrderedRoute) "На первом узле" else "На промежуточном узле"
             }
             val onTarget = RadioButton(this).apply {
                 id = View.generateViewId()
-                text = "На конечном сервере через промежуточный узел"
+                text = if (server.hasOrderedRoute) "На конечном сервере через SSH-цепочку"
+                    else "На конечном сервере через промежуточный узел"
             }
             choices.addView(onGateway)
             choices.addView(onTarget)
@@ -224,6 +229,9 @@ class PanelActivity : Activity() {
         root.addView(routeDescription)
         status = TextView(this).apply { textSize = 16f }
         root.addView(status)
+        val legacy = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        legacyAccess = legacy
+        root.addView(legacy)
 
         if (server.jumpEndpoint != null) {
             val gatewaySection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -254,38 +262,38 @@ class PanelActivity : Activity() {
             gatewayPassphraseField = secretInput("Пароль ключа промежуточного узла (если есть)").also(gatewaySection::addView)
             gatewayMethods.setOnCheckedChangeListener { _, _ -> updateGatewayAuthFields() }
             gatewayControls = gatewaySection
-            root.addView(gatewaySection)
+            legacy.addView(gatewaySection)
         }
 
         verifyButton = Button(this).apply {
             text = "Проверить ключ SSH-хоста"
             setOnClickListener { probeHost() }
         }
-        root.addView(verifyButton)
+        legacy.addView(verifyButton)
         resetButton = Button(this).apply {
             text = "Сбросить доверие к ключу SSH-хоста"
             setOnClickListener { confirmResetPin() }
         }
-        root.addView(resetButton)
+        legacy.addView(resetButton)
 
         authTitle = TextView(this).apply { textSize = 17f }
-        root.addView(authTitle)
+        legacy.addView(authTitle)
         val methods = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
         passwordRadio = RadioButton(this).apply { id = View.generateViewId(); text = "Пароль" }
         keyRadio = RadioButton(this).apply { id = View.generateViewId(); text = "Приватный ключ" }
         methods.addView(passwordRadio)
         methods.addView(keyRadio)
         methods.check(passwordRadio.id)
-        root.addView(methods)
+        legacy.addView(methods)
         passwordField = secretInput("SSH-пароль")
         passphraseField = secretInput("Пароль ключа (если есть)")
         keyButton = Button(this).apply {
             text = "Выбрать SSH-ключ"
             setOnClickListener { choosePrivateKey(REQUEST_PRIVATE_KEY) }
         }
-        root.addView(passwordField)
-        root.addView(keyButton)
-        root.addView(passphraseField)
+        legacy.addView(passwordField)
+        legacy.addView(keyButton)
+        legacy.addView(passphraseField)
         methods.setOnCheckedChangeListener { _, _ -> updateAuthFields() }
         updateAuthFields()
         updateGatewayAuthFields()
@@ -294,7 +302,12 @@ class PanelActivity : Activity() {
             text = "Открыть панель"
             setOnClickListener { openPanel() }
         }
-        root.addView(connectButton)
+        legacy.addView(connectButton)
+        if (server.hasOrderedRoute) {
+            orderedAccess = SshRouteAccess(this, hosts, server, ssh, worker, status, "Проверить и открыть панель") { request ->
+                openPanel(ordered = request)
+            }.also { it.attach(root) }
+        }
         setContentView(ScrollView(this).apply { addView(root) })
         updateRouteUi()
     }
@@ -324,10 +337,14 @@ class PanelActivity : Activity() {
     }
 
     private fun updateRouteUi() {
+        val useOrdered = targetDestination && server.hasOrderedRoute
+        legacyAccess?.visibility = if (useOrdered) View.GONE else View.VISIBLE
+        orderedAccess?.visible(useOrdered)
         gatewayControls?.visibility = if (targetDestination) View.VISIBLE else View.GONE
         val destination = if (targetDestination) "конечном сервере" else if (server.jumpEndpoint != null) "промежуточном узле" else "сервере"
         routeDescription.text = "${endpoint.username}@${endpoint.host}:${endpoint.port} → 127.0.0.1:8766 на $destination" +
-            if (targetDestination) " (через ${server.jumpEndpoint!!.host})" else ""
+            if (useOrdered) " · переходов ${server.route.size}"
+            else if (targetDestination) " (через ${server.jumpEndpoint!!.host})" else ""
         authTitle.text = if (targetDestination) "Вход на конечный сервер" else "Вход на SSH-хост"
         verifyButton.text = if (targetDestination) "Проверить ключ конечного сервера" else "Проверить ключ SSH-хоста"
         resetButton.text = if (targetDestination) "Сбросить доверие к ключу конечного сервера" else "Сбросить доверие к ключу SSH-хоста"
@@ -335,6 +352,13 @@ class PanelActivity : Activity() {
     }
 
     private fun updateTrustState() {
+        routeChoices?.let { choices ->
+            for (index in 0 until choices.childCount) choices.getChildAt(index).isEnabled = !probing && !opening
+        }
+        if (targetDestination && server.hasOrderedRoute) {
+            status.text = "Выберите способ входа для каждого узла. Ключи проверяются в порядке маршрута."
+            return
+        }
         val gatewayTrusted = !targetDestination || hosts.pin(server.id, gateway = true) != null
         val targetTrusted = hosts.pin(server.id, usesGatewayPin) != null
         gatewayVerifyButton?.isEnabled = !probing && !opening && targetDestination && !gatewayTrusted
@@ -342,9 +366,6 @@ class PanelActivity : Activity() {
         verifyButton.isEnabled = !probing && !opening && gatewayTrusted && !targetTrusted
         resetButton.isEnabled = !probing && !opening && targetTrusted
         connectButton.isEnabled = !probing && !opening && gatewayTrusted && targetTrusted
-        routeChoices?.let { choices ->
-            for (index in 0 until choices.childCount) choices.getChildAt(index).isEnabled = !probing && !opening
-        }
         status.text = when {
             !gatewayTrusted -> "Сначала сравните ключ промежуточного узла с независимым источником."
             !targetTrusted && targetDestination -> "Введите данные промежуточного узла, затем проверьте ключ конечного сервера независимо."
@@ -438,6 +459,7 @@ class PanelActivity : Activity() {
     @Deprecated("The platform document picker is used on API 26+.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (orderedAccess?.onActivityResult(requestCode, resultCode, data) == true) return
         if (requestCode in 2000..60000) {
             val pending = restorePicker
             if (pending != null && pending.code == requestCode) {
@@ -516,12 +538,18 @@ class PanelActivity : Activity() {
         return chars
     }
 
-    private fun openPanel(preset: SessionSshHandoff? = null) {
-        if (opening || probing) { preset?.clear(); return }
+    private fun openPanel(preset: SessionSshHandoff? = null, ordered: OrderedSshRequest? = null) {
+        if (opening || probing || ordered != null && !targetDestination) {
+            preset?.clear()
+            ordered?.clear()
+            orderedAccess?.setBusy(false)
+            return
+        }
         val destination = endpoint
         val viaTarget = targetDestination
-        val pin = hosts.pin(server.id, usesGatewayPin) ?: run { preset?.clear(); return }
-        val gatewayPin = if (viaTarget) hosts.pin(server.id, gateway = true) ?: run {
+        val pin = ordered?.destination?.pin ?: hosts.pin(server.id, usesGatewayPin) ?: run { preset?.clear(); return }
+        val usesLegacyGateway = ordered == null && viaTarget
+        val gatewayPin = if (usesLegacyGateway) hosts.pin(server.id, gateway = true) ?: run {
             preset?.clear(); return
         } else null
         val handedOff = if (viaTarget || server.jumpEndpoint == null) preset?.target else preset?.gateway
@@ -530,14 +558,14 @@ class PanelActivity : Activity() {
             status.text = "Данные SSH-сеанса недоступны. Введите их снова."
             return
         }
-        val request = handedOff ?: if (keyRadio.isChecked) {
+        val request = ordered?.destination?.credential ?: handedOff ?: if (keyRadio.isChecked) {
             val uri = selectedKeyUri ?: run {
                 status.text = "Сначала выберите приватный ключ ${if (viaTarget) "конечного сервера" else "SSH-хоста"}."
                 return
             }
             SessionSshCredential.Key(uri, secret(passphraseField))
         } else SessionSshCredential.Password(secret(passwordField))
-        val gatewayRequest = if (viaTarget) (preset?.gateway ?: gatewayCredentialsRequest()) ?: run {
+        val gatewayRequest = if (usesLegacyGateway) (preset?.gateway ?: gatewayCredentialsRequest()) ?: run {
             request.clear()
             preset?.clear()
             return
@@ -545,13 +573,14 @@ class PanelActivity : Activity() {
         activeHandoff = preset
         opening = true
         updateTrustState()
-        status.text = if (viaTarget) "Проверяем ключи промежуточного и конечного узлов, открываем SSH-туннель…"
+        status.text = if (viaTarget) "Проверяем ключи узлов и открываем SSH-туннель…"
         else "Открываем защищённый SSH-туннель…"
         worker.execute {
             try {
-                val jump = if (gatewayRequest != null)
-                    JumpHost(server.jumpEndpoint!!, gatewayPin!!, authentication(gatewayRequest)) else null
-                val opened = ssh.openHubPanel(destination, pin, authentication(request), jump)
+                val hops = ordered?.hops?.map { it.jump(this) } ?: listOfNotNull(gatewayRequest?.let {
+                    JumpHost(server.jumpEndpoint!!, gatewayPin!!, authentication(it))
+                })
+                val opened = ssh.openHubPanel(destination, pin, authentication(request), hops)
                 val installJob = opened.readFirstInstallJob()
                 val deployment = runCatching { opened.readDeploymentStatus() }
                     .getOrDefault(ServerDeployment.UNKNOWN)
@@ -566,6 +595,7 @@ class PanelActivity : Activity() {
                 } else null
                 runOnUiThread {
                     opening = false
+                    if (ordered != null) orderedAccess?.clear()
                     if (disposed || isFinishing || !visible || !opened.isOpen) {
                         Thread({ opened.close() }, "sovagrid-close-panel").start()
                         return@runOnUiThread
@@ -619,15 +649,14 @@ class PanelActivity : Activity() {
             } catch (error: Exception) {
                 runOnUiThread {
                     opening = false
+                    if (ordered != null) orderedAccess?.setBusy(false)
                     if (disposed || isFinishing) return@runOnUiThread
                     status.text = when (error) {
                         is HostKeyChangedException -> {
-                            val host = if (error.endpoint == server.jumpEndpoint) "промежуточного узла" else if (viaTarget) "конечного сервера" else "SSH-хоста"
-                            "КЛЮЧ $host ИЗМЕНИЛСЯ. Вход заблокирован. Сбросьте ключ в профиле после проверки."
+                            "Ключ ${error.endpoint?.routeAddress() ?: "SSH-хоста"} изменился. Вход заблокирован. Сбросьте ключ после проверки."
                         }
                         is AuthenticationFailedException -> {
-                            val host = if (error.endpoint == server.jumpEndpoint) "промежуточного узла" else if (viaTarget) "конечного сервера" else "SSH-хоста"
-                            "Неверные учётные данные $host."
+                            "Проверьте данные входа для ${error.endpoint?.routeAddress() ?: "SSH-хоста"}."
                         }
                         is IOException -> "Не удалось подтвердить путь панели через SSH. Повторите подключение."
                         else -> "Не удалось открыть панель (${error.javaClass.simpleName})."
@@ -639,6 +668,7 @@ class PanelActivity : Activity() {
                 }
             } finally {
                 request.clear()
+                ordered?.clear()
                 gatewayRequest?.clear()
                 preset?.clear()
                 if (activeHandoff === preset) activeHandoff = null
@@ -1573,6 +1603,7 @@ class PanelActivity : Activity() {
     }
 
     private fun clearSecretFields() {
+        orderedAccess?.clear()
         if (::passwordField.isInitialized) passwordField.text?.clear()
         if (::passphraseField.isInitialized) passphraseField.text?.clear()
         gatewayPasswordField?.text?.clear()
@@ -1608,6 +1639,7 @@ class PanelActivity : Activity() {
 
     override fun onStop() {
         visible = false
+        orderedAccess?.clear()
         // A system document chooser is part of this panel flow; its result still
         // needs the authenticated page and tunnel. Ordinary backgrounding closes both.
         if (uploadPickerActive || fileSavePickerActive || restorePicker != null) { super.onStop(); return }

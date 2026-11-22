@@ -41,6 +41,7 @@ class MainActivity : Activity() {
     private val ssh = SshClientCore()
     private val worker = Executors.newSingleThreadExecutor()
     private var currentServer: SavedServer? = null
+    private var orderedAccess: SshRouteAccess? = null
     private var connection: ShellConnection? = null
     private var pendingFirstConnect: SessionSshCredential? = null
     private var firstPasswordDiscarded = false
@@ -120,6 +121,8 @@ class MainActivity : Activity() {
     }
 
     private fun showServerList() {
+        orderedAccess?.clear()
+        orderedAccess = null
         screenGeneration++
         connectionAttempt++
         probing = false
@@ -170,7 +173,8 @@ class MainActivity : Activity() {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             row.addView(Button(this).apply {
                 text = "${server.label}\n${server.endpoint.username}@${server.endpoint.host}:${server.endpoint.port}" +
-                    (server.jumpEndpoint?.let { " через ${it.username}@${it.host}:${it.port}" } ?: "")
+                    (if (server.hasOrderedRoute) " · переходов ${server.route.size}"
+                    else server.jumpEndpoint?.let { " через ${it.routeAddress()}" } ?: "")
                 isAllCaps = false
                 setOnClickListener { showTerminal(server) }
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -238,21 +242,21 @@ class MainActivity : Activity() {
         form.addView(firstPassword)
         val firstPasswordHelp = label("После проверки отпечатка сервера приложение подключится с этим паролем. Для входа по ключу оставьте поле пустым.")
         form.addView(firstPasswordHelp)
-        val viaHost = CheckBox(this).apply { text = "Через промежуточный SSH-хост (ProxyJump)" }
-        val jumpHost = input("IP или адрес промежуточного хоста")
-        val jumpPort = input("SSH-порт промежуточного хоста").apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText("22")
-        }
-        val jumpUsername = input("Пользователь промежуточного хоста")
-        listOf(viaHost, jumpHost, jumpPort, jumpUsername).forEach { form.addView(it) }
+        val viaHost = CheckBox(this).apply { text = "Через другие SSH-серверы" }
+        val route = SshRouteEditor(this) {
+            host.setText("127.0.0.1")
+            port.text?.clear()
+            port.hint = "Порт обратного туннеля"
+            port.requestFocus()
+        }.apply { visibility = View.GONE }
+        form.addView(viaHost)
+        form.addView(route)
         viaHost.setOnCheckedChangeListener { _, enabled ->
-            listOf(jumpHost, jumpPort, jumpUsername).forEach { it.visibility = if (enabled) View.VISIBLE else View.GONE }
+            route.visibility = if (enabled) View.VISIBLE else View.GONE
             firstPassword.visibility = if (enabled) View.GONE else View.VISIBLE
             firstPasswordHelp.visibility = if (enabled) View.GONE else View.VISIBLE
             if (enabled) firstPassword.text?.clear()
         }
-        listOf(jumpHost, jumpPort, jumpUsername).forEach { it.visibility = View.GONE }
         val dialog = AlertDialog.Builder(this)
             .setTitle("Новый сервер")
             .setView(ScrollView(this).apply { addView(form) })
@@ -269,16 +273,18 @@ class MainActivity : Activity() {
                         username.text.toString().trim()
                     )
                 }.getOrNull()
-                val gateway = if (viaHost.isChecked) runCatching {
-                    Endpoint(jumpHost.text.toString().trim(), jumpPort.text.toString().toInt(), jumpUsername.text.toString().trim())
-                }.getOrNull() else null
-                if (endpoint == null || name.text.isBlank() || (viaHost.isChecked && gateway == null)) {
+                val hops = if (viaHost.isChecked) route.endpoints() ?: return@setOnClickListener else emptyList()
+                if (endpoint == null || name.text.isBlank()) {
                     host.error = "Проверьте адрес, порт, пользователя и название"
                     return@setOnClickListener
                 }
                 val firstCredential = if (!viaHost.isChecked && firstPassword.text?.isNotEmpty() == true)
                     SessionSshCredential.Password(secret(firstPassword)) else null
-                val server = hosts.add(name.text.toString(), endpoint, gateway)
+                val server = runCatching { hosts.addRoute(name.text.toString(), endpoint, hops) }.getOrElse {
+                    firstCredential?.clear()
+                    name.error = "Не удалось сохранить профиль SSH"
+                    return@setOnClickListener
+                }
                 dialog.dismiss()
                 showTerminal(server, firstCredential)
             }
@@ -302,6 +308,8 @@ class MainActivity : Activity() {
         connection = null
         if (staleConnection != null) worker.execute { staleConnection.close() }
         currentServer = server
+        orderedAccess?.clear()
+        orderedAccess = null
         selectedKeyUri = null
         selectedJumpKeyUri = null
         controlNext = false
@@ -314,7 +322,8 @@ class MainActivity : Activity() {
             setOnClickListener { showServerList() }
         })
         root.addView(label("${server.label} · ${server.endpoint.username}@${server.endpoint.host}:${server.endpoint.port}", 19f))
-        server.jumpEndpoint?.let { root.addView(label("Через ${it.username}@${it.host}:${it.port} (SSH-переход)")) }
+        if (server.hasOrderedRoute) root.addView(label("SSH-маршрут · переходов ${server.route.size}"))
+        else server.jumpEndpoint?.let { root.addView(label("Через ${it.routeAddress()} (SSH-переход)")) }
         status = label("Проверка доверия к серверу…")
         root.addView(status)
         val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -395,6 +404,12 @@ class MainActivity : Activity() {
             setOnClickListener { connect(server) }
         }
         controls.addView(connectButton)
+        if (server.hasOrderedRoute) {
+            for (i in 0 until controls.childCount) controls.getChildAt(i).visibility = View.GONE
+            orderedAccess = SshRouteAccess(this, hosts, server, ssh, worker, status, "Проверить и подключиться") { request ->
+                connect(server, ordered = request)
+            }.also { it.attach(controls) }
+        }
         val controlsHeight = minOf(300.dp(), (resources.displayMetrics.heightPixels * 0.42f).roundToInt())
         authControls = ScrollView(this).apply { addView(controls) }
         root.addView(authControls, LinearLayout.LayoutParams(
@@ -487,7 +502,9 @@ class MainActivity : Activity() {
         setContentView(root)
 
         updateTrustState(server)
-        if (server.jumpEndpoint != null && hosts.pin(server.id, gateway = true) == null) {
+        if (server.hasOrderedRoute) {
+            status.text = "Выберите способ входа для каждого узла. При первом подключении сравните его отпечаток."
+        } else if (server.jumpEndpoint != null && hosts.pin(server.id, gateway = true) == null) {
             probeHost(server, gateway = true)
         } else if (server.jumpEndpoint == null && hosts.pin(server.id) == null) {
             probeHost(server, gateway = false)
@@ -511,6 +528,7 @@ class MainActivity : Activity() {
     }
 
     private fun clearSecretFields() {
+        orderedAccess?.clear()
         if (::passwordField.isInitialized) passwordField.text?.clear()
         if (::passphraseField.isInitialized) passphraseField.text?.clear()
         jumpPasswordField?.text?.clear()
@@ -518,6 +536,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateTrustState(server: SavedServer) {
+        if (server.hasOrderedRoute) return
         val gatewayTrusted = server.jumpEndpoint == null || hosts.pin(server.id, gateway = true) != null
         val destinationTrusted = hosts.pin(server.id) != null
         jumpProbeButton?.isEnabled = !probing && !gatewayTrusted
@@ -653,6 +672,7 @@ class MainActivity : Activity() {
     @Deprecated("This small app uses the platform document picker directly.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (orderedAccess?.onActivityResult(requestCode, resultCode, data) == true) return
         if (resultCode == RESULT_OK && requestCode == REQUEST_PRIVATE_KEY) {
             val uri = data?.data
             if (!hosts.recordKeySelection(currentServer?.id ?: return, uri?.let { SshKeyReference.id(it.toString()) })) {
@@ -686,20 +706,27 @@ class MainActivity : Activity() {
         else credential.clear()
     }
 
-    private fun connect(server: SavedServer, firstCredential: SessionSshCredential? = null) {
-        val pin = hosts.pin(server.id) ?: run { firstCredential?.clear(); return }
-        val gatewayPin = if (server.jumpEndpoint != null)
+    private fun connect(server: SavedServer, firstCredential: SessionSshCredential? = null, ordered: OrderedSshRequest? = null) {
+        val pin = ordered?.destination?.pin ?: hosts.pin(server.id) ?: run { firstCredential?.clear(); return }
+        val gatewayPin = if (ordered == null && server.jumpEndpoint != null)
             hosts.pin(server.id, gateway = true) ?: run { firstCredential?.clear(); return } else null
         if (connection != null || currentServer?.id != server.id) {
             firstCredential?.clear()
+            ordered?.clear()
+            orderedAccess?.setBusy(false)
             return
         }
         val generation = screenGeneration
         val attempt = ++connectionAttempt
-        val surface = terminalSurface ?: run { firstCredential?.clear(); return }
+        val surface = terminalSurface ?: run {
+            firstCredential?.clear()
+            ordered?.clear()
+            orderedAccess?.setBusy(false)
+            return
+        }
         val initialColumns = terminalColumns
         val initialRows = terminalRows
-        val request = firstCredential ?: if (keyRadio.isChecked) {
+        val request = ordered?.destination?.credential ?: firstCredential ?: if (keyRadio.isChecked) {
             val uri = selectedKeyUri
             if (uri == null) {
                 status.text = "Сначала выберите приватный ключ."
@@ -707,18 +734,18 @@ class MainActivity : Activity() {
             }
             SessionSshCredential.Key(uri, secret(passphraseField))
         } else SessionSshCredential.Password(secret(passwordField))
-        val gatewayRequest = if (server.jumpEndpoint != null) gatewayCredentialsRequest() ?: run {
+        val gatewayRequest = if (ordered == null && server.jumpEndpoint != null) gatewayCredentialsRequest() ?: run {
             request.clear()
             return
         } else null
-        val reusable = SessionSshHandoff(server.id, request.duplicate(), gatewayRequest?.duplicate())
+        val reusable = if (ordered == null) SessionSshHandoff(server.id, request.duplicate(), gatewayRequest?.duplicate()) else null
         connectButton.isEnabled = false
         status.text = "Подключаемся и проверяем сохранённые ключи…"
         worker.execute {
             try {
-                val route = if (gatewayRequest != null) {
-                    JumpHost(server.jumpEndpoint!!, gatewayPin!!, authentication(gatewayRequest))
-                } else null
+                val route = ordered?.hops?.map { it.jump(this) } ?: listOfNotNull(gatewayRequest?.let {
+                    JumpHost(server.jumpEndpoint!!, gatewayPin!!, authentication(it))
+                })
                 val opened = ssh.openShell(server.endpoint, pin, authentication(request),
                     onOutput = { text ->
                         if (connectionAttempt == attempt) surface.enqueueFromReader(text)
@@ -741,7 +768,7 @@ class MainActivity : Activity() {
                             }
                         }
                     },
-                    jump = route,
+                    hops = route,
                     columns = initialColumns,
                     rows = initialRows
                 )
@@ -749,14 +776,15 @@ class MainActivity : Activity() {
                     if (disposed || screenGeneration != generation || connectionAttempt != attempt ||
                         currentServer?.id != server.id) {
                         closeAsync(opened)
-                        reusable.clear()
+                        reusable?.clear()
                         return@runOnUiThread
                     }
                     // The shell can exit before this UI callback runs. In that case
                     // onClosed saw no connection yet, so restore the retry controls here.
                     if (!opened.isOpen) {
+                        orderedAccess?.setBusy(false)
                         closeAsync(opened)
-                        reusable.clear()
+                        reusable?.clear()
                         status.text = "Сервер закрыл соединение."
                         connectButton.isEnabled = true
                         commandField.isEnabled = false
@@ -768,8 +796,9 @@ class MainActivity : Activity() {
                     connection = opened
                     sessionHandoff?.clear()
                     sessionHandoff = reusable
-                    status.text = if (route == null) "Подключено. Ключ сервера совпал с сохранённым."
-                    else "Подключено через промежуточный узел. Оба ключа совпали с сохранёнными."
+                    if (ordered != null) orderedAccess?.clear()
+                    status.text = if (route.isEmpty()) "Подключено. Ключ сервера совпал с сохранённым."
+                    else "Подключено через SSH-маршрут. Все ключи проверены."
                     commandField.isEnabled = true
                     sendButton.isEnabled = true
                     terminalButtons.forEach { it.isEnabled = true }
@@ -780,20 +809,19 @@ class MainActivity : Activity() {
                     appendOutput("\r\n[SSH-сессия открыта]\r\n")
                 }
             } catch (error: Exception) {
-                reusable.clear()
+                reusable?.clear()
                 postUi {
                     if (screenGeneration != generation || connectionAttempt != attempt ||
                         currentServer?.id != server.id) return@postUi
+                    orderedAccess?.setBusy(false)
                     when (error) {
                         is HostKeyChangedException -> {
-                            val hop = if (error.endpoint == server.jumpEndpoint) "ПРОМЕЖУТОЧНОГО УЗЛА" else "СЕРВЕРА"
-                            status.text = "КЛЮЧ $hop ИЗМЕНИЛСЯ. Вход заблокирован."
+                            status.text = "Ключ ${error.endpoint?.routeAddress() ?: "сервера"} изменился. Вход заблокирован."
                             appendOutput("\nОжидался ${error.expectedFingerprint}\nПолучен ${error.presentedFingerprint}\n")
                             connectButton.isEnabled = false
                         }
                         is AuthenticationFailedException -> {
-                            status.text = if (error.endpoint == server.jumpEndpoint) "Неверные учётные данные промежуточного узла."
-                            else "Неверные учётные данные конечного сервера."
+                            status.text = "Проверьте данные входа для ${error.endpoint?.routeAddress() ?: "сервера"}."
                             connectButton.isEnabled = true
                         }
                         else -> {
@@ -805,6 +833,7 @@ class MainActivity : Activity() {
             } finally {
                 request.clear()
                 gatewayRequest?.clear()
+                ordered?.clear()
             }
         }
     }
@@ -944,6 +973,10 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        if (orderedAccess != null) {
+            orderedAccess?.clear()
+            connectionAttempt++
+        }
         // PanelActivity consumes its one-time handoff in onCreate before this
         // onStop during normal in-app navigation. A still-pending value means
         // the app left the foreground before the handoff completed.

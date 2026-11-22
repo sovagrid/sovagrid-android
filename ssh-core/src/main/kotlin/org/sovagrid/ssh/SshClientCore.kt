@@ -46,7 +46,7 @@ class ServerBootstrapException(message: String) : IOException(message)
 /** The gateway key is pinned independently from the destination key. Credentials are never stored. */
 class JumpHost(val endpoint: Endpoint, val pinnedWireBase64: String, val authentication: Authentication)
 
-private const val MAX_SSH_HOPS = 16
+const val MAX_SSH_HOPS = 16
 
 class SshClientCore {
     init {
@@ -72,7 +72,7 @@ class SshClientCore {
     fun probe(endpoint: Endpoint, jump: JumpHost? = null): HostKeySnapshot =
         probe(endpoint, listOfNotNull(jump))
 
-    internal fun probe(endpoint: Endpoint, hops: List<JumpHost>): HostKeySnapshot {
+    fun probe(endpoint: Endpoint, hops: List<JumpHost>): HostKeySnapshot {
         val verifier = ProbeVerifier()
         try {
             connectRoute(endpoint, verifier, hops).use {
@@ -152,8 +152,8 @@ class SshClientCore {
                      jump: JumpHost? = null): LocalForwardConnection =
         openHubPanel(endpoint, pinnedWireBase64, authentication, listOfNotNull(jump))
 
-    internal fun openHubPanel(endpoint: Endpoint, pinnedWireBase64: String, authentication: Authentication,
-                              hops: List<JumpHost>): LocalForwardConnection =
+    fun openHubPanel(endpoint: Endpoint, pinnedWireBase64: String, authentication: Authentication,
+                     hops: List<JumpHost>): LocalForwardConnection =
         openPinnedRoute(endpoint, pinnedWireBase64, authentication, hops) { route ->
             val socket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
             try {
@@ -170,8 +170,8 @@ class SshClientCore {
                   jump: JumpHost? = null): SftpConnection =
         openFiles(endpoint, pinnedWireBase64, authentication, listOfNotNull(jump))
 
-    internal fun openFiles(endpoint: Endpoint, pinnedWireBase64: String, authentication: Authentication,
-                           hops: List<JumpHost>): SftpConnection =
+    fun openFiles(endpoint: Endpoint, pinnedWireBase64: String, authentication: Authentication,
+                  hops: List<JumpHost>): SftpConnection =
         openPinnedRoute(endpoint, pinnedWireBase64, authentication, hops) { route ->
             SftpConnection(route, route.client.newSFTPClient())
         }
@@ -189,7 +189,7 @@ class SshClientCore {
     ): ShellConnection = openShell(endpoint, pinnedWireBase64, authentication, onOutput, onClosed,
         listOfNotNull(jump), columns, rows)
 
-    internal fun openShell(
+    fun openShell(
         endpoint: Endpoint,
         pinnedWireBase64: String,
         authentication: Authentication,

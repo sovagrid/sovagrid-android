@@ -44,6 +44,7 @@ class FilesActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var server: SavedServer
     private var connection: SftpConnection? = null
+    private var orderedAccess: SshRouteAccess? = null
     private var selectedKey: Uri? = null
     private var selectedGatewayKey: Uri? = null
     private var pendingDownload: String? = null
@@ -108,6 +109,8 @@ class FilesActivity : Activity() {
     }
 
     private fun showLogin(message: String? = null) {
+        orderedAccess?.clear()
+        orderedAccess = null
         verifyButton = null
         gatewayPasswordRadio = null
         gatewayKeyRadio = null
@@ -118,9 +121,16 @@ class FilesActivity : Activity() {
         root.addView(Button(this).apply { text = "← Серверы"; setOnClickListener { finish() } })
         root.addView(text("Файлы · ${server.label}", 23f))
         root.addView(text("${server.endpoint.username}@${server.endpoint.host}:${server.endpoint.port}" +
-            (server.jumpEndpoint?.let { " через ${it.username}@${it.host}:${it.port}" } ?: "")))
+            (if (server.hasOrderedRoute) " · переходов ${server.route.size}" else server.jumpEndpoint?.let { " через ${it.routeAddress()}" } ?: "")))
         status = text(message ?: "SSH-пароли и ключи используются только для текущего подключения.")
         root.addView(status)
+        if (server.hasOrderedRoute) {
+            orderedAccess = SshRouteAccess(this, hosts, server, ssh, worker, status, "Проверить и открыть файлы") { request ->
+                connect(request)
+            }.also { it.attach(root) }
+            setContentView(ScrollView(this).apply { addView(root) })
+            return
+        }
         val targetPin = hosts.pin(server.id)
         val gatewayPin = if (server.jumpEndpoint == null) null else hosts.pin(server.id, gateway = true)
         if (server.jumpEndpoint != null && gatewayPin == null) {
@@ -292,22 +302,30 @@ class FilesActivity : Activity() {
 
     private fun readKey(uri: Uri): String = SshKeyPicker.read(this, uri)
 
-    private fun connect() {
-        if (busy || connection != null) return
-        val targetPin = hosts.pin(server.id) ?: return
-        val gatewayPin = if (server.jumpEndpoint != null) hosts.pin(server.id, gateway = true) ?: return else null
-        val target = credentials(false) ?: return
-        val gateway = if (server.jumpEndpoint != null) credentials(true) ?: run { target.clear(); return } else null
+    private fun connect(ordered: OrderedSshRequest? = null) {
+        if (busy || connection != null) {
+            ordered?.clear()
+            orderedAccess?.setBusy(false)
+            return
+        }
+        val targetPin = ordered?.destination?.pin ?: hosts.pin(server.id) ?: return
+        val usesLegacyGateway = ordered == null && server.jumpEndpoint != null
+        val gatewayPin = if (usesLegacyGateway) hosts.pin(server.id, gateway = true) ?: return else null
+        val target = if (ordered == null) credentials(false) ?: return else null
+        val gateway = if (usesLegacyGateway) credentials(true) ?: run { target?.clear(); return } else null
         busy = true
         cancelled.set(false)
         val requestId = ++generation
-        loginButton.isEnabled = false
+        if (ordered == null) loginButton.isEnabled = false
         status.text = "Подключаемся и проверяем сохранённые ключи…"
         worker.execute {
             var opened: SftpConnection? = null
             try {
-                val route = if (gateway != null) JumpHost(server.jumpEndpoint!!, gatewayPin!!, authentication(gateway)) else null
-                val active = ssh.openFiles(server.endpoint, targetPin, authentication(target), route)
+                val route = ordered?.hops?.map { it.jump(this) } ?: listOfNotNull(gateway?.let {
+                    JumpHost(server.jumpEndpoint!!, gatewayPin!!, authentication(it))
+                })
+                val login = ordered?.destination?.authenticate(this) ?: authentication(checkNotNull(target))
+                val active = ssh.openFiles(server.endpoint, targetPin, login, route)
                 opened = active
                 if (cancelled.get()) { active.close(); return@execute }
                 val home = active.home()
@@ -316,6 +334,8 @@ class FilesActivity : Activity() {
                     connection = active
                     directory = home
                     busy = false
+                    orderedAccess?.clear()
+                    orderedAccess = null
                     showBrowser()
                     loadDirectory(home)
                 }
@@ -324,15 +344,16 @@ class FilesActivity : Activity() {
                 runOnUiThread {
                     if (disposed || generation != requestId) return@runOnUiThread
                     busy = false
-                    loginButton.isEnabled = true
+                    if (ordered == null) loginButton.isEnabled = true else orderedAccess?.setBusy(false)
                     status.text = when (error) {
-                        is HostKeyChangedException -> "Ключ SSH-хоста изменился. Вход заблокирован; проверьте хост независимо."
+                        is HostKeyChangedException -> "Ключ ${error.endpoint?.routeAddress() ?: "SSH-хоста"} изменился. Вход заблокирован."
                         is AuthenticationFailedException -> "Неверные данные входа: ${error.endpoint?.host ?: "сервер"}."
                         else -> "Не удалось открыть SFTP (${error.javaClass.simpleName})."
                     }
                 }
             } finally {
-                target.clear()
+                target?.clear()
+                ordered?.clear()
                 gateway?.clear()
             }
         }
@@ -478,6 +499,7 @@ class FilesActivity : Activity() {
         pickerTimeout?.let(pickerHandler::removeCallbacks)
         pickerTimeout = null
         pickerActive = false
+        if (orderedAccess?.onActivityResult(requestCode, resultCode, data) == true) return
         val keySelection = requestCode == REQUEST_KEY || requestCode == REQUEST_GATEWAY_KEY
         val uri = data?.data?.takeIf { it.scheme == "content" || keySelection && SshKeyPicker.internal(it) }
         if ((requestCode == REQUEST_DOWNLOAD || requestCode == REQUEST_UPLOAD) && connection == null) {
@@ -631,6 +653,7 @@ class FilesActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
+        orderedAccess?.clear()
         if (pickerActive && connection != null) {
             val timeout = Runnable {
                 if (pickerActive) {
@@ -654,6 +677,7 @@ class FilesActivity : Activity() {
 
     override fun onDestroy() {
         disposed = true
+        orderedAccess?.clear()
         pickerTimeout?.let(pickerHandler::removeCallbacks)
         cancelled.set(true)
         connection?.let(::closeAsync)
