@@ -22,6 +22,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
@@ -61,6 +62,7 @@ class HubActivity : Activity() {
     @Volatile private var disposed = false
     private var addressDraft = ""
     private var usernameDraft = ""
+    private var showingLoginChallenge = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         AppTheme.apply(this)
@@ -83,6 +85,7 @@ class HubActivity : Activity() {
     }
 
     private fun showLogin(notice: String? = null) {
+        showingLoginChallenge = false
         val root = column()
         root.addView(label("SovaGrid Hub", 26f))
         root.addView(label("Вход в мониторинг по HTTPS"))
@@ -125,66 +128,114 @@ class HubActivity : Activity() {
             val secret = CharArray(password.text.length) { password.text[it] }
             val account = usernameDraft
             password.text.clear()
-            login.isEnabled = false
-            status.text = "Вход и загрузка мониторинга…"
-            val generation = ++requestGeneration
-            worker.execute {
-                var acquiredToken: String? = null
-                try {
-                    if (disposed || generation != requestGeneration) return@execute
-                    val acquiredSession = candidate.login(account, secret)
-                    acquiredToken = acquiredSession.token
-                    val latest = candidate.snapshot(acquiredSession)
-                    postUi {
-                        if (generation != requestGeneration) {
-                            worker.execute { runCatching { candidate.logout(acquiredSession.token) } }
-                            return@postUi
-                        }
-                        api = candidate
-                        session = acquiredSession
-                        selectedTab = Tab.SERVERS
-                        selectedCheckServerId = null
-                        checkSummary = null
-                        checksError = null
-                        selectedServiceServerId = latest.servers.firstOrNull {
-                            acquiredSession.canAdminister(it.id)
-                        }?.id ?: latest.servers.firstOrNull()?.id
-                        serviceControl = null
-                        serviceBusy = false
-                        selectedContainerServerId = latest.servers.firstOrNull {
-                            acquiredSession.canAdminister(it.id)
-                        }?.id ?: latest.servers.firstOrNull()?.id
-                        selectedContainerId = null
-                        containerControl = null
-                        containerBusy = false
-                        selectedFilesystemServerId = latest.servers.firstOrNull()?.id
-                        filesystemState = null
-                        filesystemBusy = false
-                        filesystemMessage = "Откройте вкладку «Диски» для загрузки правил."
-                        showDashboard(latest)
-                    }
-                } catch (error: Exception) {
-                    acquiredToken?.let { runCatching { candidate.logout(it) } }
-                    postUi {
-                        if (generation != requestGeneration) return@postUi
-                        status.text = when (error) {
-                            is HubIdentityException -> "Hub не подтвердил учётную запись и её права. Обновите Hub или обратитесь к администратору."
-                            is HubHttpException -> when (error.statusCode) {
-                                401, 403 -> "Неверный логин или пароль, либо доступ запрещён."
-                                else -> "Hub ответил кодом ${error.statusCode}."
-                            }
-                            else -> "Не удалось подключиться к Hub. Проверьте HTTPS-адрес и сеть."
-                        }
-                        login.isEnabled = true
-                    }
-                } finally {
-                    secret.fill('\u0000')
-                }
-            }
+            runLoginStep(candidate, login, status, secret) { candidate.login(account, secret) }
         }
         root.addView(login)
         root.addView(status)
         setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    private fun showLoginChallenge(candidate: HubApi, challenge: HubLoginChallenge) {
+        showingLoginChallenge = true
+        val form = HubLoginCodeForm(this, "$usernameDraft · $addressDraft", ::cancelLoginChallenge)
+        form.onSubmit { method, secret ->
+            runLoginStep(candidate, form.confirm, form.status, secret, secondFactor = true) {
+                candidate.completeLogin(challenge, method, secret)
+            }
+        }
+        setContentView(form.root)
+    }
+
+    private fun cancelLoginChallenge() {
+        requestGeneration++
+        showLogin()
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        if (showingLoginChallenge) cancelLoginChallenge() else super.onBackPressed()
+    }
+
+    private fun runLoginStep(candidate: HubApi, submit: Button, status: TextView, secret: CharArray,
+                             secondFactor: Boolean = false, authenticate: () -> HubLoginResult) {
+        submit.isEnabled = false
+        status.text = if (secondFactor) "Проверяем код…" else "Входим в Hub…"
+        val generation = ++requestGeneration
+        worker.execute {
+            var token: String? = null
+            try {
+                val result = try {
+                    if (disposed || generation != requestGeneration) return@execute
+                    authenticate()
+                } finally {
+                    secret.fill('\u0000')
+                }
+                when (result) {
+                    is HubLoginResult.NeedsCode -> postUi {
+                        if (generation == requestGeneration) {
+                            showLoginChallenge(candidate, result.challenge)
+                        }
+                    }
+                    is HubLoginResult.SignedIn -> {
+                        val acquired = result.session
+                        token = acquired.token
+                        val latest = candidate.snapshot(acquired)
+                        runOnUiThread {
+                            if (disposed || generation != requestGeneration) {
+                                CompletableFuture.runAsync { runCatching { candidate.logout(acquired.token) } }
+                            } else {
+                                openDashboard(candidate, acquired, latest)
+                            }
+                        }
+                    }
+                }
+            } catch (error: Exception) {
+                token?.let { runCatching { candidate.logout(it) } }
+                postUi {
+                    if (generation != requestGeneration) return@postUi
+                    status.text = loginError(error, secondFactor)
+                    submit.isEnabled = true
+                }
+            }
+        }
+    }
+
+    private fun loginError(error: Exception, secondFactor: Boolean): String = when (error) {
+        is HubIdentityException -> "Hub не подтвердил учётную запись и её права."
+        is HubLoginProtocolException -> "Не удалось прочитать запрос кода. Проверьте версию Hub."
+        is HubHttpException -> when (error.statusCode) {
+            401, 403 -> if (secondFactor) "Код не принят. Повторите попытку или вернитесь ко входу."
+                else "Неверный логин или пароль, либо доступ запрещён."
+            429 -> "Слишком много попыток. Подождите и попробуйте снова."
+            503 -> if (secondFactor) "Проверка кода недоступна. Обратитесь к администратору Hub."
+                else "Hub временно недоступен."
+            else -> "Hub ответил кодом ${error.statusCode}."
+        }
+        else -> "Не удалось подключиться к Hub. Проверьте HTTPS-адрес и сеть."
+    }
+
+    private fun openDashboard(candidate: HubApi, acquired: HubSession, latest: HubSnapshot) {
+        showingLoginChallenge = false
+        api = candidate
+        session = acquired
+        selectedTab = Tab.SERVERS
+        selectedCheckServerId = null
+        checkSummary = null
+        checksError = null
+        val firstServer = latest.servers.firstOrNull()?.id
+        val firstAdministered = latest.servers.firstOrNull { acquired.canAdminister(it.id) }?.id ?: firstServer
+        selectedServiceServerId = firstAdministered
+        serviceControl = null
+        serviceBusy = false
+        selectedContainerServerId = firstAdministered
+        selectedContainerId = null
+        containerControl = null
+        containerBusy = false
+        selectedFilesystemServerId = firstServer
+        filesystemState = null
+        filesystemBusy = false
+        filesystemMessage = "Откройте вкладку «Диски» для загрузки правил."
+        showDashboard(latest)
     }
 
     private fun showDashboard(latest: HubSnapshot) {

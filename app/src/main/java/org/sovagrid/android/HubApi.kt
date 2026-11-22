@@ -67,16 +67,38 @@ internal class HubApi(address: String) {
         origin = URI("https", null, uri.host, uri.port, null, null, null).toASCIIString()
     }
 
-    fun login(username: String, password: CharArray): HubSession {
+    fun login(username: String, password: CharArray): HubLoginResult {
         require(username.isNotBlank() && password.isNotEmpty()) { "Введите логин и пароль" }
-        val body = JSONObject()
+        val reply = postLogin("/api/v1/session", JSONObject()
             .put("username", username)
-            .put("password", String(password))
-            .toString()
-            .toByteArray(StandardCharsets.UTF_8)
+            .put("password", String(password)))
+        val payload = JSONObject(reply.body)
+        return when (reply.status) {
+            200, 201 -> {
+                if (payload.has("challenge")) throw HubLoginProtocolException()
+                HubLoginResult.SignedIn(HubSessionParser.login(payload.sessionFields(), username))
+            }
+            202 -> HubLoginResult.NeedsCode(HubLoginChallenge.parse(payload.plainFields()))
+            else -> throw HubLoginProtocolException()
+        }
+    }
+
+    fun completeLogin(challenge: HubLoginChallenge, method: HubCodeMethod, code: CharArray): HubLoginResult {
+        require(method.accepts(java.nio.CharBuffer.wrap(code)))
+        val reply = postLogin("/api/v1/session/challenge", JSONObject()
+            .put("id", challenge.id)
+            .put("method", method.wire)
+            .put("code", String(code)))
+        if (reply.status != 200) throw HubLoginProtocolException()
+        val payload = JSONObject(reply.body)
+        if (payload.has("challenge") || !payload.has("user") || !payload.has("expires_at")) throw HubLoginProtocolException()
+        return HubLoginResult.SignedIn(HubSessionParser.login(payload.sessionFields(), ""))
+    }
+
+    private fun postLogin(path: String, payload: JSONObject): HubResponse {
+        val body = payload.toString().toByteArray(StandardCharsets.UTF_8)
         try {
-            val response = request("POST", "/api/v1/session", body = body)
-            return HubSessionParser.login(JSONObject(response).sessionFields(), username)
+            return requestResponse("POST", path, body = body)
         } finally {
             body.fill(0)
         }
@@ -307,8 +329,14 @@ internal class HubApi(address: String) {
         request("DELETE", "/api/v1/session", token = token)
     }
 
+    private class HubResponse(val status: Int, val body: String)
+
     private fun request(method: String, path: String, token: String? = null, body: ByteArray? = null,
-                        idempotencyKey: String? = null): String {
+                        idempotencyKey: String? = null): String =
+        requestResponse(method, path, token, body, idempotencyKey).body
+
+    private fun requestResponse(method: String, path: String, token: String? = null, body: ByteArray? = null,
+                                idempotencyKey: String? = null): HubResponse {
         val connection = (URI(origin + path).toURL().openConnection() as HttpsURLConnection)
         connection.instanceFollowRedirects = false
         connection.connectTimeout = 10_000
@@ -326,8 +354,8 @@ internal class HubApi(address: String) {
             if (body != null) connection.outputStream.use { it.write(body) }
             val status = connection.responseCode
             if (status !in 200..299) throw HubHttpException(status)
-            if (status == 204) return ""
-            return connection.inputStream.use { input ->
+            if (status == 204) return HubResponse(status, "")
+            val responseBody = connection.inputStream.use { input ->
                 val output = java.io.ByteArrayOutputStream()
                 val chunk = ByteArray(8192)
                 while (true) {
@@ -338,6 +366,7 @@ internal class HubApi(address: String) {
                 }
                 String(output.toByteArray(), StandardCharsets.UTF_8)
             }
+            return HubResponse(status, responseBody)
         } finally {
             connection.disconnect()
         }
