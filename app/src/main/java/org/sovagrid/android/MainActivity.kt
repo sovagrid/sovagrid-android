@@ -231,28 +231,44 @@ class MainActivity : Activity() {
     private fun showAddDialog() {
         val form = column()
         val name = input("Название, например Сервер")
-        val host = input("Адрес или IP")
-        val port = input("Порт SSH").apply {
+        val host = input("IP или DNS-имя цели")
+        val port = input("SSH-порт цели").apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             setText("22")
         }
-        val username = input("Пользователь")
-        listOf(name, host, port, username).forEach { form.addView(it) }
+        val username = input("SSH-пользователь цели")
+        form.addView(name)
+        form.addView(label("Конечный сервер", 18f))
+        val directTargetHelp = "Напрямую: IP или DNS-имя сервера, доступного с телефона, например server.example.com. " +
+            "Порт укажите отдельно, обычно 22. Введите SSH-логин этой машины."
+        val targetHelp = label(directTargetHelp)
+        form.addView(targetHelp)
+        listOf(host, port, username).forEach { form.addView(it) }
         val firstPassword = input("SSH-пароль для первого входа (не сохраняется)", true)
         form.addView(firstPassword)
         val firstPasswordHelp = label("После проверки отпечатка сервера приложение подключится с этим паролем. Для входа по ключу оставьте поле пустым.")
         form.addView(firstPasswordHelp)
-        val viaHost = CheckBox(this).apply { text = "Через другие SSH-серверы" }
+        val viaHost = CheckBox(this).apply { text = "Через VPS или другой SSH-сервер" }
+        val routeLoginHelp = label(
+            "После сохранения приложение проверит отпечатки и запросит пароль или ключ для каждого узла по очереди."
+        ).apply { visibility = View.GONE }
         val route = SshRouteEditor(this) {
-            host.setText("127.0.0.1")
-            port.text?.clear()
-            port.hint = "Порт обратного туннеля"
+            if (host.text.toString().trim() != "127.0.0.1") {
+                host.setText("127.0.0.1")
+                port.text?.clear()
+            }
             port.requestFocus()
         }.apply { visibility = View.GONE }
         form.addView(viaHost)
+        form.addView(routeLoginHelp)
         form.addView(route)
         viaHost.setOnCheckedChangeListener { _, enabled ->
             route.visibility = if (enabled) View.VISIBLE else View.GONE
+            routeLoginHelp.visibility = route.visibility
+            targetHelp.text = if (enabled)
+                "Укажите IP или DNS-имя цели, доступное с последнего перехода. Порт укажите отдельно. " +
+                    "Здесь нужны реквизиты конечной машины."
+            else directTargetHelp
             firstPassword.visibility = if (enabled) View.GONE else View.VISIBLE
             firstPasswordHelp.visibility = if (enabled) View.GONE else View.VISIBLE
             if (enabled) firstPassword.text?.clear()
@@ -275,7 +291,7 @@ class MainActivity : Activity() {
                 }.getOrNull()
                 val hops = if (viaHost.isChecked) route.endpoints() ?: return@setOnClickListener else emptyList()
                 if (endpoint == null || name.text.isBlank()) {
-                    host.error = "Проверьте адрес, порт, пользователя и название"
+                    host.error = "Проверьте IP или DNS-имя цели, отдельный SSH-порт, SSH-логин и название"
                     return@setOnClickListener
                 }
                 val firstCredential = if (!viaHost.isChecked && firstPassword.text?.isNotEmpty() == true)

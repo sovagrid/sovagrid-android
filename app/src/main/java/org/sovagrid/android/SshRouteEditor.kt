@@ -35,12 +35,23 @@ internal class SshRouteEditor(context: Context, reverseDestination: () -> Unit) 
     init {
         orientation = VERTICAL
         addView(TextView(context).apply {
-            text = "Первый узел доступен с телефона. Каждый следующий адрес открывается из сети предыдущего узла."
+            text = "Промежуточные SSH-серверы"
+            textSize = 18f
+        })
+        addView(TextView(context).apply {
+            text = "Например, телефон → vps.example.com:22 → 10.0.0.15:22. " +
+                "Первый переход доступен с телефона, каждый следующий — с предыдущего. " +
+                "Для каждого укажите его IP или DNS-имя, отдельный SSH-порт и пользователя."
         })
         addView(list)
         addView(addButton)
+        addView(TextView(context).apply {
+            text = "Для готового обратного туннеля укажите у цели 127.0.0.1 и порт, который слушает " +
+                "последний переход. Например, для -R 2222:localhost:22 порт цели — 2222, " +
+                "а SSH-порт VPS по-прежнему обычно 22. В полях цели оставьте логин домашнего сервера."
+        })
         addView(Button(context).apply {
-            text = "Цель за обратным туннелем"
+            text = "Подставить 127.0.0.1 и ввести порт туннеля"
             isAllCaps = false
             setOnClickListener { reverseDestination() }
         })
@@ -68,9 +79,9 @@ internal class SshRouteEditor(context: Context, reverseDestination: () -> Unit) 
     private fun addHop() {
         val box = LinearLayout(context).apply { orientation = VERTICAL }
         val title = TextView(context).apply { textSize = 17f }
-        val host = field("Адрес перехода")
-        val port = field("Порт перехода").apply { inputType = InputType.TYPE_CLASS_NUMBER; setText("22") }
-        val username = field("Пользователь перехода")
+        val host = field("IP или DNS-имя перехода")
+        val port = field("SSH-порт перехода").apply { inputType = InputType.TYPE_CLASS_NUMBER; setText("22") }
+        val username = field("SSH-пользователь перехода")
         val up = Button(context).apply { text = "Выше"; isAllCaps = false }
         val down = Button(context).apply { text = "Ниже"; isAllCaps = false }
         val remove = Button(context).apply { text = "Удалить"; isAllCaps = false }
@@ -100,7 +111,7 @@ internal class SshRouteEditor(context: Context, reverseDestination: () -> Unit) 
     private fun renderOrder() {
         list.removeAllViews()
         rows.forEachIndexed { index, row ->
-            row.title.text = if (index == 0) "Первый узел" else "Переход ${index + 1}"
+            row.title.text = if (index == 0) "Переход 1 · доступен с телефона" else "Переход ${index + 1}"
             row.up.isEnabled = index > 0
             row.down.isEnabled = index < rows.lastIndex
             row.remove.isEnabled = rows.size > 1
