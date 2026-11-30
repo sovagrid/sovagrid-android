@@ -671,7 +671,7 @@ class PanelActivity : Activity() {
                 pendingInstall?.let(::discardPendingInstall)
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW,
-                        Uri.parse("https://github.com/sovagrid/sovagrid-blueprint/releases/tag/server-v1.0.0")))
+                        Uri.parse(ServerBootstrap.RELEASE_PAGE_URL)))
                 } catch (_: ActivityNotFoundException) {
                     Toast.makeText(this, "Не удалось открыть страницу загрузки", Toast.LENGTH_LONG).show()
                 }

@@ -10,10 +10,12 @@ data class FirstInstallJob(val state: FirstInstallState, val stage: String = "",
 
 /** A fixed, detached root job survives phone backgrounding and can be reattached read-only. */
 object ServerBootstrap {
-    const val VERSION = "1.0.0"
-    const val EXPECTED_SOURCE_SHA256 = "3bf84864d79bfcc64cbbc56d37815d5fc172d27d6bca9e5db780606a9aea9a7a"
-    const val EXPECTED_MANIFEST_SHA256 = "94c0405382866d24f8b685a7df09c962a4e5f32cf2b5c9dd7b41f3644ea0cfbd"
-    private const val BUNDLE_URL = "https://github.com/sovagrid/sovagrid-blueprint/releases/download/server-v1.0.0/SovaGrid-server-source.tar.gz"
+    const val VERSION = "1.4.1"
+    const val EXPECTED_SOURCE_SHA256 = "5c5e1e604daffae10973fe119fee95884765017c196048bda50f7800cc379e74"
+    const val EXPECTED_MANIFEST_SHA256 = "29457a8efb1a9ea58adc56acfc33883fced95308c599559bb203ac64e3169372"
+    private const val RELEASES_URL = "https://github.com/sovagrid/sovagrid-blueprint/releases"
+    const val RELEASE_PAGE_URL = "$RELEASES_URL/tag/server-v$VERSION"
+    private const val BUNDLE_URL = "$RELEASES_URL/download/server-v$VERSION/SovaGrid-server-source.tar.gz"
     const val MAX_OUTPUT_BYTES = 160
     private val stages = setOf("START", "DOWNLOAD", "VERIFY", "EXTRACT", "RUN", "CHECK")
     private val reasons = setOf("ROOT", "UBUNTU", "EXISTING", "UNKNOWN", "DOWNLOAD", "DOWNLOAD_TOOL", "HASH", "ARCHIVE", "LAYOUT", "STAGE", "RUN", "RESULT", "INTERRUPTED")
