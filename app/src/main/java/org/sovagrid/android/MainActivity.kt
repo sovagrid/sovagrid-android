@@ -12,16 +12,15 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
-import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import android.text.InputType
 import org.sovagrid.ssh.Authentication
 import org.sovagrid.ssh.AuthenticationFailedException
@@ -54,14 +53,12 @@ class MainActivity : Activity() {
     @Volatile private var connectionAttempt = 0
     private var terminalColumns = 80
     private var terminalRows = 24
-    private var controlNext = false
 
     private lateinit var status: TextView
     private var terminalSurface: TerminalSurface? = null
-    private lateinit var authControls: ScrollView
+    private lateinit var terminalWorkspace: TerminalWorkspace
     private lateinit var passwordField: EditText
     private lateinit var passphraseField: EditText
-    private lateinit var commandField: EditText
     private lateinit var keyButton: Button
     private var jumpPasswordField: EditText? = null
     private var jumpPassphraseField: EditText? = null
@@ -71,13 +68,10 @@ class MainActivity : Activity() {
     private var jumpProbeButton: Button? = null
     private var jumpResetButton: Button? = null
     private lateinit var connectButton: Button
-    private lateinit var sendButton: Button
     private lateinit var probeButton: Button
     private lateinit var resetButton: Button
     private lateinit var passwordRadio: RadioButton
     private lateinit var keyRadio: RadioButton
-    private lateinit var ctrlButton: Button
-    private val terminalButtons = ArrayList<Button>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         AppTheme.apply(this)
@@ -128,7 +122,6 @@ class MainActivity : Activity() {
         probing = false
         terminalSurface?.closeSurface()
         terminalSurface = null
-        terminalButtons.clear()
         clearSecretFields()
         pendingFirstConnect?.clear()
         pendingFirstConnect = null
@@ -328,21 +321,21 @@ class MainActivity : Activity() {
         orderedAccess = null
         selectedKeyUri = null
         selectedJumpKeyUri = null
-        controlNext = false
-        terminalButtons.clear()
         terminalColumns = 80
         terminalRows = 24
-        val root = column()
-        root.addView(Button(this).apply {
-            text = "← Серверы"
-            setOnClickListener { showServerList() }
-        })
-        root.addView(label("${server.label} · ${server.endpoint.username}@${server.endpoint.host}:${server.endpoint.port}", 19f))
-        if (server.hasOrderedRoute) root.addView(label("SSH-маршрут · переходов ${server.route.size}"))
-        else server.jumpEndpoint?.let { root.addView(label("Через ${it.routeAddress()} (SSH-переход)")) }
-        status = label("Проверка доверия к серверу…")
-        root.addView(status)
-        val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val root = TerminalWorkspace(this,
+            target = server.endpoint.routeAddress(),
+            onBack = { showServerList() },
+            onDisconnect = { disconnectCurrent() },
+            onExtras = { showTerminalExtras(server) },
+            onInput = { sendTerminalInput(it) },
+            onKeyboard = { terminalSurface?.focusTerminal() })
+        terminalWorkspace = root
+        status = root.status
+        status.text = "Проверка доверия к серверу…"
+        val controls = root.authForm
+        if (server.hasOrderedRoute) controls.addView(label("SSH-маршрут · переходов ${server.route.size}"))
+        else server.jumpEndpoint?.let { controls.addView(label("Через ${it.routeAddress()} (SSH-переход)")) }
 
         jumpProbeButton = null
         jumpResetButton = null
@@ -426,98 +419,37 @@ class MainActivity : Activity() {
                 connect(server, ordered = request)
             }.also { it.attach(controls) }
         }
-        val controlsHeight = minOf(300.dp(), (resources.displayMetrics.heightPixels * 0.42f).roundToInt())
-        authControls = ScrollView(this).apply { addView(controls) }
-        root.addView(authControls, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, controlsHeight
-        ))
 
+        val generation = screenGeneration
         val surface = TerminalSurface(this,
             onInput = { sendTerminalInput(it) },
             onResize = { columns, rows -> resizeTerminal(columns, rows) },
+            onReady = {
+                if (screenGeneration == generation && currentServer?.id == server.id) {
+                    updateTrustState(server)
+                    orderedAccess?.setBusy(false)
+                    connectWithFirstCredential(server)
+                }
+            },
             onFailure = {
-                showTerminal(server)
-                status.text = "Экран терминала перезапущен системой. Подключитесь снова."
+                if (screenGeneration == generation && currentServer?.id == server.id) {
+                    connectionAttempt++
+                    disconnectCurrent()
+                    terminalSurface?.closeSurface()
+                    terminalSurface = null
+                    connectButton.isEnabled = false
+                    orderedAccess?.setBusy(true)
+                    status.text = "Не удалось загрузить терминал. Обновите Android System WebView или приложение и откройте сервер снова."
+                    pendingFirstConnect?.clear()
+                    pendingFirstConnect = null
+                }
             })
         terminalSurface = surface
-        root.addView(surface, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-        ))
-
-        val keyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        fun key(title: String, data: String) = Button(this).apply {
-            text = title
-            isAllCaps = false
-            setOnClickListener { sendTerminalInput(data) }
-        }.also { keyRow.addView(it); terminalButtons.add(it) }
-        key("Esc", "\u001b")
-        key("Tab", "\t")
-        ctrlButton = Button(this).apply {
-            text = "Ctrl"
-            isAllCaps = false
-            setOnClickListener {
-                controlNext = !controlNext
-                text = if (controlNext) "Ctrl ✓" else "Ctrl"
-            }
-        }.also { keyRow.addView(it); terminalButtons.add(it) }
-        key("←", "\u001b[D")
-        key("↑", "\u001b[A")
-        key("↓", "\u001b[B")
-        key("→", "\u001b[C")
-        key("↵", "\r")
-        key("^C", "\u0003")
-        key("^D", "\u0004")
-        key("^Z", "\u001a")
-        Button(this).apply {
-            text = "Вставить"
-            isAllCaps = false
-            setOnClickListener { pasteClipboard() }
-        }.also { keyRow.addView(it); terminalButtons.add(it) }
-        root.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(keyRow)
-        })
-
-        val commandRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        commandField = input("Команда или текст").apply {
-            isEnabled = false
-            imeOptions = EditorInfo.IME_ACTION_SEND
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_SEND) {
-                    sendCommand()
-                    true
-                } else false
-            }
-        }
-        sendButton = Button(this).apply {
-            text = "Отправить"
-            isEnabled = false
-            setOnClickListener { sendCommand() }
-        }
-        commandRow.addView(commandField, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        commandRow.addView(sendButton)
-        root.addView(commandRow)
-        terminalButtons.forEach { it.isEnabled = false }
-        root.addView(Button(this).apply {
-            text = "Отключиться"
-            setOnClickListener { disconnectCurrent() }
-        })
-        root.addView(Button(this).apply {
-            text = "Панель / установка SovaGrid через SSH"
-            isAllCaps = false
-            setOnClickListener {
-                if (connection?.isOpen == true) {
-                    sessionHandoff?.let {
-                        EphemeralSshHandoff.offer(it)
-                        sessionHandoff = null
-                    }
-                }
-                startActivity(Intent(this@MainActivity, PanelActivity::class.java).putExtra("server_id", server.id))
-            }
-        })
+        root.mountTerminal(surface)
         setContentView(root)
 
         updateTrustState(server)
+        orderedAccess?.setBusy(true)
         if (server.hasOrderedRoute) {
             status.text = "Выберите способ входа для каждого узла. При первом подключении сравните его отпечаток."
         } else if (server.jumpEndpoint != null && hosts.pin(server.id, gateway = true) == null) {
@@ -527,7 +459,6 @@ class MainActivity : Activity() {
         } else if (firstCredential != null && server.jumpEndpoint == null) {
             connectWithFirstCredential(server)
         }
-        appendOutput("SovaGrid SSH · коснитесь экрана для клавиатуры; команды остаются в одной сессии.\r\n")
     }
 
     private fun updateAuthFields() {
@@ -559,7 +490,7 @@ class MainActivity : Activity() {
         jumpResetButton?.isEnabled = !probing && server.jumpEndpoint != null && gatewayTrusted
         probeButton.isEnabled = !probing && gatewayTrusted && !destinationTrusted
         resetButton.isEnabled = !probing && destinationTrusted
-        connectButton.isEnabled = !probing && gatewayTrusted && destinationTrusted
+        connectButton.isEnabled = terminalSurface?.isReady == true && !probing && gatewayTrusted && destinationTrusted
         status.text = when {
             !gatewayTrusted -> "Сначала проверьте ключ промежуточного хоста."
             !destinationTrusted -> "Проверьте ключ конечного сервера. Для перехода потребуются учётные данные промежуточного узла."
@@ -596,6 +527,7 @@ class MainActivity : Activity() {
         val request = if (server.jumpEndpoint != null && !gateway) gatewayCredentialsRequest() ?: return else null
         val checkedEndpoint = if (gateway) server.jumpEndpoint!! else server.endpoint
         val generation = screenGeneration
+        val attempt = connectionAttempt
         probing = true
         probeButton.isEnabled = false
         jumpProbeButton?.isEnabled = false
@@ -608,7 +540,7 @@ class MainActivity : Activity() {
                 val route = if (request != null) JumpHost(server.jumpEndpoint!!, gatewayPin!!, authentication(request)) else null
                 val observed = ssh.probe(checkedEndpoint, route)
                 postUi {
-                    if (screenGeneration != generation || currentServer?.id != server.id) return@postUi
+                    if (screenGeneration != generation || connectionAttempt != attempt || currentServer?.id != server.id) return@postUi
                     probing = false
                     status.text = "Новый ключ: ${observed.fingerprintSha256}"
                     AlertDialog.Builder(this)
@@ -648,7 +580,7 @@ class MainActivity : Activity() {
                 }
             } catch (error: Exception) {
                 postUi {
-                    if (screenGeneration != generation || currentServer?.id != server.id) return@postUi
+                    if (screenGeneration != generation || connectionAttempt != attempt || currentServer?.id != server.id) return@postUi
                     probing = false
                     pendingFirstConnect?.clear()
                     pendingFirstConnect = null
@@ -716,10 +648,10 @@ class MainActivity : Activity() {
     }
 
     private fun connectWithFirstCredential(server: SavedServer) {
+        if (terminalSurface?.isReady != true || currentServer?.id != server.id || hosts.pin(server.id) == null) return
         val credential = pendingFirstConnect ?: return
         pendingFirstConnect = null
-        if (currentServer?.id == server.id && hosts.pin(server.id) != null) connect(server, credential)
-        else credential.clear()
+        connect(server, credential)
     }
 
     private fun connect(server: SavedServer, firstCredential: SessionSshCredential? = null, ordered: OrderedSshRequest? = null) {
@@ -738,6 +670,13 @@ class MainActivity : Activity() {
             firstCredential?.clear()
             ordered?.clear()
             orderedAccess?.setBusy(false)
+            return
+        }
+        if (!surface.isReady) {
+            firstCredential?.clear()
+            ordered?.clear()
+            orderedAccess?.setBusy(true)
+            status.text = "Терминал ещё загружается. Подождите перед подключением."
             return
         }
         val initialColumns = terminalColumns
@@ -775,12 +714,7 @@ class MainActivity : Activity() {
                                 sessionHandoff = null
                                 status.text = "Сервер закрыл соединение."
                                 connectButton.isEnabled = true
-                                commandField.isEnabled = false
-                                sendButton.isEnabled = false
-                                terminalButtons.forEach { it.isEnabled = false }
-                                controlNext = false
-                                ctrlButton.text = "Ctrl"
-                                authControls.visibility = View.VISIBLE
+                                terminalWorkspace.showConnected(false)
                             }
                         }
                     },
@@ -803,10 +737,7 @@ class MainActivity : Activity() {
                         reusable?.clear()
                         status.text = "Сервер закрыл соединение."
                         connectButton.isEnabled = true
-                        commandField.isEnabled = false
-                        sendButton.isEnabled = false
-                        terminalButtons.forEach { it.isEnabled = false }
-                        authControls.visibility = View.VISIBLE
+                        terminalWorkspace.showConnected(false)
                         return@runOnUiThread
                     }
                     connection = opened
@@ -815,14 +746,11 @@ class MainActivity : Activity() {
                     if (ordered != null) orderedAccess?.clear()
                     status.text = if (route.isEmpty()) "Подключено. Ключ сервера совпал с сохранённым."
                     else "Подключено через SSH-маршрут. Все ключи проверены."
-                    commandField.isEnabled = true
-                    sendButton.isEnabled = true
-                    terminalButtons.forEach { it.isEnabled = true }
-                    authControls.visibility = View.GONE
+                    terminalWorkspace.showConnected(true)
                     if (terminalColumns != initialColumns || terminalRows != initialRows) {
                         resizeTerminal(terminalColumns, terminalRows)
                     }
-                    appendOutput("\r\n[SSH-сессия открыта]\r\n")
+                    surface.focusTerminal()
                 }
             } catch (error: Exception) {
                 reusable?.clear()
@@ -833,7 +761,9 @@ class MainActivity : Activity() {
                     when (error) {
                         is HostKeyChangedException -> {
                             status.text = "Ключ ${error.endpoint?.routeAddress() ?: "сервера"} изменился. Вход заблокирован."
-                            appendOutput("\nОжидался ${error.expectedFingerprint}\nПолучен ${error.presentedFingerprint}\n")
+                            AlertDialog.Builder(this).setTitle("SSH-ключ изменился")
+                                .setMessage("Ожидался ${error.expectedFingerprint}\nПолучен ${error.presentedFingerprint}\n\nПроверьте изменения на сервере перед новым входом.")
+                                .setPositiveButton("Закрыть", null).show()
                             connectButton.isEnabled = false
                         }
                         is AuthenticationFailedException -> {
@@ -856,32 +786,24 @@ class MainActivity : Activity() {
 
     private fun readKeyText(uri: Uri): String = SshKeyPicker.read(this, uri)
 
-    private fun sendCommand() {
-        val command = commandField.text.toString()
-        if (command.isEmpty()) return
-        commandField.text.clear()
-        if (controlNext && command.length == 1) {
-            val control = TerminalKeys.control(command)
-            if (control != null) {
-                controlNext = false
-                ctrlButton.text = "Ctrl"
-                sendRaw(control)
-                return
-            }
-        }
-        controlNext = false
-        ctrlButton.text = "Ctrl"
-        sendRaw(command + "\r")
+    private fun sendTerminalInput(data: String) {
+        if (data.isNotEmpty()) sendRaw(data)
     }
 
-    private fun sendTerminalInput(data: String) {
-        if (data.isEmpty()) return
-        val transformed = if (controlNext) TerminalKeys.control(data) else null
-        if (controlNext) {
-            controlNext = false
-            ctrlButton.text = "Ctrl"
-        }
-        sendRaw(transformed ?: data)
+    private fun showTerminalExtras(server: SavedServer) {
+        val actions = mutableListOf("Панель / установка SovaGrid через SSH")
+        if (connection?.isOpen == true) actions.add("Вставить из буфера")
+        AlertDialog.Builder(this).setTitle("Дополнительно")
+            .setItems(actions.toTypedArray()) { _, index ->
+                if (index == 1) pasteClipboard()
+                else {
+                    if (connection?.isOpen == true) sessionHandoff?.let {
+                        EphemeralSshHandoff.offer(it)
+                        sessionHandoff = null
+                    }
+                    startActivity(Intent(this, PanelActivity::class.java).putExtra("server_id", server.id))
+                }
+            }.show()
     }
 
     private fun sendRaw(data: String) {
@@ -915,11 +837,11 @@ class MainActivity : Activity() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val value = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
         if (value.isEmpty()) {
-            status.text = "Буфер обмена пуст."
+            Toast.makeText(this, "Буфер обмена пуст.", Toast.LENGTH_SHORT).show()
             return
         }
         if (value.length > 16_384) {
-            status.text = "Для одной вставки допускается не более 16 384 символов."
+            Toast.makeText(this, "Для одной вставки допускается не более 16 384 символов.", Toast.LENGTH_LONG).show()
             return
         }
         val action = { terminalSurface?.paste(value) }
@@ -939,21 +861,12 @@ class MainActivity : Activity() {
         connection = null
         sessionHandoff?.clear()
         sessionHandoff = null
-        commandField.isEnabled = false
-        sendButton.isEnabled = false
-        terminalButtons.forEach { it.isEnabled = false }
-        controlNext = false
-        ctrlButton.text = "Ctrl"
         val server = currentServer
         connectButton.isEnabled = server != null && hosts.pin(server.id) != null &&
             (server.jumpEndpoint == null || hosts.pin(server.id, gateway = true) != null)
         status.text = "Отключено."
-        authControls.visibility = View.VISIBLE
+        terminalWorkspace.showConnected(false)
         worker.execute { old.close() }
-    }
-
-    private fun appendOutput(chunk: String) {
-        terminalSurface?.writeLocal(chunk)
     }
 
     private fun postUi(action: () -> Unit) {
@@ -989,10 +902,9 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
-        if (orderedAccess != null) {
-            orderedAccess?.clear()
-            connectionAttempt++
-        }
+        connectionAttempt++
+        probing = false
+        clearSecretFields()
         // PanelActivity consumes its one-time handoff in onCreate before this
         // onStop during normal in-app navigation. A still-pending value means
         // the app left the foreground before the handoff completed.
@@ -1008,6 +920,12 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        currentServer?.let { server ->
+            if (connection == null && terminalSurface?.isReady == true) {
+                updateTrustState(server)
+                orderedAccess?.setBusy(false)
+            }
+        }
         if (firstPasswordDiscarded && currentServer != null && ::status.isInitialized) {
             status.text = "Пароль первого входа очищен при выходе из приложения. Введите его снова после проверки ключа."
             firstPasswordDiscarded = false

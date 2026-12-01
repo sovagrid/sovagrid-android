@@ -22,44 +22,73 @@ const lightTheme = {
   brightCyan: '#008999', brightWhite: '#142642'
 };
 
-const terminal = new Terminal({
-  cols: 80,
-  rows: 24,
-  scrollback: 2000,
-  cursorBlink: true,
-  fontSize: 15,
-  fontFamily: 'monospace',
-  theme: matchMedia('(prefers-color-scheme: dark)').matches ? darkTheme : lightTheme
-});
-const fit = new FitAddon.FitAddon();
-terminal.loadAddon(fit);
-terminal.open(document.getElementById('terminal'));
+try {
+  const terminal = new Terminal({
+    cols: 80,
+    rows: 24,
+    scrollback: 2000,
+    cursorBlink: true,
+    fontSize: 15,
+    fontFamily: 'monospace',
+    theme: matchMedia('(prefers-color-scheme: dark)').matches ? darkTheme : lightTheme
+  });
+  const fit = new FitAddon.FitAddon();
+  terminal.loadAddon(fit);
+  terminal.open(document.getElementById('terminal'));
+  terminal.loadAddon(new CanvasAddon.CanvasAddon());
+  // Android InputConnection is the only keyboard owner, including composition and hardware keys.
+  terminal.attachCustomKeyEventHandler(() => false);
 
-let lastColumns = 0;
-let lastRows = 0;
-function fitAndReport() {
-  fit.fit();
-  if (terminal.cols !== lastColumns || terminal.rows !== lastRows) {
-    lastColumns = terminal.cols;
-    lastRows = terminal.rows;
-    AndroidTerminal.resize(lastColumns, lastRows);
+  let lastCursorMode;
+  function reportCursorMode() {
+    const mode = terminal.modes.applicationCursorKeysMode;
+    if (mode !== lastCursorMode) {
+      lastCursorMode = mode;
+      AndroidTerminal.cursorMode(mode);
+    }
   }
-}
+  terminal.onWriteParsed(reportCursorMode);
 
-terminal.onData(data => AndroidTerminal.input(data));
-if (typeof ResizeObserver !== 'undefined') {
-  new ResizeObserver(() => requestAnimationFrame(fitAndReport)).observe(document.getElementById('terminal'));
-} else {
-  window.setInterval(fitAndReport, 500);
-}
-if (window.visualViewport) window.visualViewport.addEventListener('resize', () => requestAnimationFrame(fitAndReport));
-window.addEventListener('resize', () => requestAnimationFrame(fitAndReport));
+  let lastColumns = 0;
+  let lastRows = 0;
+  function fitAndReport() {
+    fit.fit();
+    if (terminal.cols !== lastColumns || terminal.rows !== lastRows) {
+      lastColumns = terminal.cols;
+      lastRows = terminal.rows;
+      AndroidTerminal.resize(lastColumns, lastRows);
+    }
+  }
 
-window.sovaWrite = data => terminal.write(data, () => AndroidTerminal.drained());
-window.sovaPaste = data => terminal.paste(data);
-window.sovaFocus = () => terminal.focus();
+  terminal.onData(data => AndroidTerminal.input(data));
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => requestAnimationFrame(fitAndReport)).observe(document.getElementById('terminal'));
+  } else {
+    window.setInterval(fitAndReport, 500);
+  }
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', () => requestAnimationFrame(fitAndReport));
+  window.addEventListener('resize', () => requestAnimationFrame(fitAndReport));
 
-requestAnimationFrame(() => {
-  fitAndReport();
-  AndroidTerminal.ready(terminal.cols, terminal.rows);
-});
+  window.sovaWrite = data => terminal.write(data, () => {
+    reportCursorMode();
+    AndroidTerminal.drained();
+  });
+  window.sovaPaste = data => terminal.paste(data);
+  window.sovaFocus = () => terminal.focus();
+  window.sovaTheme = dark => {
+    terminal.options.theme = dark ? darkTheme : lightTheme;
+    const background = terminal.options.theme.background;
+    for (const element of [document.documentElement, document.body, document.getElementById('terminal')]) {
+      element.style.backgroundColor = background;
+    }
+  };
+
+  requestAnimationFrame(() => {
+    try {
+      fitAndReport();
+      reportCursorMode();
+      AndroidTerminal.ready(terminal.cols, terminal.rows);
+    } catch { AndroidTerminal.failed(); }
+  });
+
+} catch { AndroidTerminal.failed(); }

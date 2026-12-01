@@ -60,6 +60,7 @@ class SshKeyVaultInstrumentation : Instrumentation() {
             SshClientCore() // Exercise Keystore after SSHJ installs its bundled crypto provider.
             if (mode != "full") {
                 when (mode) {
+                    "terminal-input" -> checkTerminalInput()
                     "public-ui" -> publicCopy(vault)
                     "public-save-ui" -> publicSave(vault)
                     "panel-files-setup" -> panelFilesSetup(vault)

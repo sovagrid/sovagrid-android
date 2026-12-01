@@ -10,9 +10,9 @@ data class FirstInstallJob(val state: FirstInstallState, val stage: String = "",
 
 /** A fixed, detached root job survives phone backgrounding and can be reattached read-only. */
 object ServerBootstrap {
-    const val VERSION = "1.4.1"
-    const val EXPECTED_SOURCE_SHA256 = "56e259883134f70ce7813cc8cb732e77ed7cd81deac6b7dcda5d113cd05c6a0c"
-    const val EXPECTED_MANIFEST_SHA256 = "8576ddc2ac072e2b90c44bd57b86a2a9917e4d6b88470826e96e3304b2ad3618"
+    const val VERSION = "1.6.0"
+    const val EXPECTED_SOURCE_SHA256 = "fb359417655e97e36b6ad878955c52a89f3927520c99b19ccfa043d1df1df566"
+    const val EXPECTED_MANIFEST_SHA256 = "a0eaaf1196917dbfa8178d99b7f1bf3f171eb4d5dad9a83997062b70100328a4"
     private const val RELEASES_URL = "https://github.com/sovagrid/sovagrid-blueprint/releases"
     const val RELEASE_PAGE_URL = "$RELEASES_URL/tag/server-v$VERSION"
     private const val BUNDLE_URL = "$RELEASES_URL/download/server-v$VERSION/SovaGrid-server-source.tar.gz"

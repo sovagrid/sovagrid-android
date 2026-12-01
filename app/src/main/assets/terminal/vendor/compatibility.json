@@ -1,0 +1,24 @@
+{
+  "compiler": "esbuild 0.25.12",
+  "target": "chrome80",
+  "packages": {
+    "@xterm/xterm": {
+      "version": "5.5.0",
+      "upstream_sha256": "1f991ac3b4b283ebf96e60ae23a00a52765dd3a2e46fa6fdda9f1aab032f7495",
+      "transformed_sha256": "ccbe30e1e5317698114a7b0409675616f780ce88910757082cebe06cee6141b8",
+      "asset": "xterm/xterm.js"
+    },
+    "@xterm/addon-fit": {
+      "version": "0.10.0",
+      "upstream_sha256": "bdaefa370b1bfc42ee88d46fe6072400902a4d4b2d45cd93438dda9b23c97089",
+      "transformed_sha256": "6024e1f291325b84cb9ca6f020a29bc58d81cd637da8db13edac93e76f423a9b",
+      "asset": "fit/addon-fit.js"
+    },
+    "@xterm/addon-canvas": {
+      "version": "0.7.0",
+      "upstream_sha256": "7b3e904d5bec98b54d26674994cf994396c4af0971010ffd0d4983229b65d933",
+      "transformed_sha256": "1c1f73f7d5260fcb76e19bef37936adde875a987266438a5b49a57bc48f9f6e0",
+      "asset": "canvas/addon-canvas.js"
+    }
+  }
+}
